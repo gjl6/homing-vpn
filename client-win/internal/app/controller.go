@@ -36,7 +36,7 @@ const (
 	// MainWindowTitle 主窗口标题（单实例/托盘用）。
 	MainWindowTitle = AppName + " " + Version
 	// MutexName 单实例互斥体名（Global 前缀保证跨会话唯一）。
-	MutexName = `Global\HomingWinClient-1.0.0`
+	MutexName = `Global\HomingWinClient-1.0.1`
 	// AutoStartTaskName 计划任务名。
 	AutoStartTaskName = "HomingWinClient"
 )

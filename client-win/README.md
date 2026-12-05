@@ -1,7 +1,7 @@
 # 归途 Homing —— Windows 客户端（client-win）
 
 Windows 桌面客户端：Go 1.27 + walk（原生 Win32 UI）+ wireguard-go 用户态隧道 + Wintun 虚拟网卡，
-纯 Go、`CGO_ENABLED=0`，单 exe 发布。版本 **1.0.0**。
+纯 Go、`CGO_ENABLED=0`，单 exe 发布。版本 **1.0.1**。
 
 面向用户的说明见 [`assets/README.txt`](assets/README.txt)（会随发布 zip 一起分发）。
 
@@ -18,7 +18,7 @@ Windows 桌面客户端：Go 1.27 + walk（原生 Win32 UI）+ wireguard-go 用�
 - 代理出口自助接口：`GET/POST http://10.8.0.1:51822/api/self/proxy`（经隧道，3s 超时）
 - 开机自启：schtasks ONLOGON + HighestAvailable（计划任务 `HomingWinClient`）
 - 日志：界面事件面板 + `%ProgramData%\Homing\logs\` 按天滚动 + 一键导出
-- 单实例（`Global\HomingWinClient-1.0.0` 互斥体）、UAC 提权重启、Windows 关机/注销清理钩子
+- 单实例（`Global\HomingWinClient-1.0.1` 互斥体）、UAC 提权重启、Windows 关机/注销清理钩子
 - 异常退出兜底：清理计划写入 `state.json`，下次启动先执行残留清理（删除旧旁路路由 / 还原 DNS）
 
 ## 目录结构
@@ -67,13 +67,18 @@ powershell -ExecutionPolicy Bypass -File scripts/build-win.ps1            # 构�
 powershell -ExecutionPolicy Bypass -File scripts/build-win.ps1 -SkipUpload # 只构建
 ```
 
-产物：`client-win/dist/homing-win-1.0.0-amd64.zip`（`homing-win.exe` + `homing-win-console.exe` + `wintun.dll` + `wintun-LICENSE.txt` + `homing.ico` + `README.txt`）与 `.sha256`。
+产物：`client-win/dist/homing-win-1.0.1-amd64.zip`（`homing-win.exe` + `homing-win-console.exe` + `wintun.dll` + `wintun-LICENSE.txt` + `homing.ico` + `README.txt`）与 `.sha256`。
+
+> exe 必须内嵌 Windows manifest（Common Controls 6.0），否则 walk 创建 ToolTip 时会报
+> `TTM_ADDTOOL failed` 直接启动失败。资源已提交为 `cmd/homing-win/rsrc_windows_amd64.syso`
+> （由 `homing-win.exe.manifest` + `assets/homing.ico` 经 rsrc 生成），构建脚本会自动重新生成。
 
 ## 命令行诊断（不需要管理员）
 
 ```
 homing-win-console.exe --version
 homing-win-console.exe --selftest
+homing-win-console.exe --ui-selftest                 # 创建主窗口 2 秒后自动退出，验证 walk/资源
 homing-win-console.exe --dry-run-connect <配置文件路径 | 本地配置序号/名称/ID>
 ```
 
@@ -88,5 +93,5 @@ homing-win-console.exe --dry-run-connect <配置文件路径 | 本地配置序�
   （wireguard-go 只从 exe 目录 / System32 加载）。
 - 若系统同时运行其它 VPN/代理（Clash 等）可能存在路由 / DNS 冲突；建议先退出其它 VPN。
 - 首次启动杀毒软件可能拦截 `wintun.dll`，需加入信任。
-- exe 未嵌入图标资源（`homing.ico` 随包分发，托盘/窗口图标在运行时从内嵌 PNG 加载）；
-  如需 exe 图标可用 rsrc 等工具生成 `.syso` 后重新构建。
+- exe 已通过 rsrc 内嵌 manifest（Common Controls 6.0，修复 `TTM_ADDTOOL failed`）与图标；
+  若自行构建，请保留 `cmd/homing-win/rsrc_windows_amd64.syso` 或让 `scripts/build-win.ps1` 重新生成。

@@ -11,6 +11,7 @@
 //
 //	homing-win.exe --selftest
 //	homing-win.exe --dry-run-connect <配置文件路径 | 本地配置 ID / 名称 / 序号>
+//	homing-win.exe --ui-selftest
 //	homing-win.exe --version
 package main
 
@@ -18,7 +19,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
+	"time"
 
 	"homing/client-win/internal/app"
 	"homing/client-win/internal/ui"
@@ -31,12 +34,14 @@ func main() {
 		dryRun   = flag.String("dry-run-connect", "", "打印连接某配置将执行的 netsh 命令，不创建适配器、不需要管理员")
 		version  = flag.Bool("version", false, "打印版本号")
 		dataDir  = flag.String("data-dir", "", "覆盖数据目录（默认 %ProgramData%\\Homing，诊断用）")
+		uiTest   = flag.Bool("ui-selftest", false, "创建并显示主窗口约 2 秒后自动退出（UI 自检，不需要管理员）")
 	)
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "归途 Homing Windows 客户端 %s\n\n用法：\n", app.Version)
 		fmt.Fprintf(os.Stderr, "  homing-win.exe                           启动图形界面（需要管理员权限，会自动请求 UAC）\n")
 		fmt.Fprintf(os.Stderr, "  homing-win.exe --selftest                诊断信息（不需要管理员）\n")
 		fmt.Fprintf(os.Stderr, "  homing-win.exe --dry-run-connect <配置>   打印将执行的 netsh 命令（配置文件路径，或本地配置 ID/名称/序号）\n")
+		fmt.Fprintf(os.Stderr, "  homing-win.exe --ui-selftest             创建主窗口约 2 秒后自动退出（UI 自检，不需要管理员）\n")
 		fmt.Fprintf(os.Stderr, "  homing-win.exe --version                 打印版本号\n\n可选参数：\n")
 		flag.PrintDefaults()
 	}
@@ -51,6 +56,9 @@ func main() {
 	}
 	if *dryRun != "" {
 		os.Exit(runDryRun(*dryRun, *dataDir))
+	}
+	if *uiTest {
+		os.Exit(runUISelfTest(*dataDir))
 	}
 	if flag.NArg() > 0 {
 		app.MessageBox(app.AppName, "无法识别的参数："+flag.Arg(0)+"\n\n请查看 --help 或使用 --selftest / --dry-run-connect。", app.MsgBoxIconWarning)
@@ -111,5 +119,28 @@ func runGUI(dataDir string) int {
 		app.MessageBox(app.AppName, "界面启动失败：\n"+err.Error(), app.MsgBoxIconError)
 		return 1
 	}
+	return 0
+}
+
+// runUISelfTest 创建主窗口并短暂显示后退出：不需要管理员权限，用于验证
+// exe 内嵌资源（manifest → Common Controls 6）与 walk 窗口/托盘初始化正常。
+// 使用临时数据目录，不读写用户的 %ProgramData%\Homing，也不会连接隧道。
+func runUISelfTest(dataDir string) int {
+	if dataDir == "" {
+		dataDir = filepath.Join(os.TempDir(), "homing-uitest")
+	}
+	_ = os.Setenv("HOMING_DATA_DIR", dataDir)
+	ctrl, err := app.New()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "UI SELFTEST FAIL: 初始化失败:", err)
+		return 1
+	}
+	ctrl.Start()
+	defer ctrl.Shutdown()
+	if err := ui.RunSelfTest(ctrl, 2*time.Second); err != nil {
+		fmt.Fprintln(os.Stderr, "UI SELFTEST FAIL:", err)
+		return 1
+	}
+	fmt.Println("UI SELFTEST OK: 主窗口与托盘创建成功（2 秒后自动退出）")
 	return 0
 }

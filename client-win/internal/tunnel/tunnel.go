@@ -29,7 +29,7 @@ import (
 )
 
 // Version 客户端版本号。
-const Version = "1.0.0"
+const Version = "1.0.1"
 
 // IfaceName 是 Wintun 虚拟网卡名（随驱动安装，netsh 用的友好名）。
 const IfaceName = "Homing"

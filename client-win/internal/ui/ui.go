@@ -74,6 +74,24 @@ func Run(ctrl *app.Controller) error {
 	return m.run()
 }
 
+// RunSelfTest 创建主窗口并短暂显示后自动关闭，用于不需要管理员权限的 UI 自检
+// （验证资源/manifest、Common Controls 6 与工具提示初始化正常，不会真的连接隧道）。
+func RunSelfTest(ctrl *app.Controller, timeout time.Duration) error {
+	m := &Main{ctrl: ctrl, model: &profileTableModel{}}
+	if err := m.create(); err != nil {
+		return err
+	}
+	if timeout > 0 {
+		time.AfterFunc(timeout, func() {
+			m.mw.Synchronize(func() {
+				m.exiting.Store(true)
+				m.mw.Close()
+			})
+		})
+	}
+	return m.run()
+}
+
 func (m *Main) create() error {
 	icon, err := loadIcon()
 	if err != nil {
@@ -83,7 +101,7 @@ func (m *Main) create() error {
 
 	statusGroup := declarative.GroupBox{
 		Title:  "连接状态",
-		Layout: declarative.Grid{Rows: 9, Columns: 2, Margins: declarative.Margins{Left: 10, Top: 10, Right: 10, Bottom: 10}},
+		Layout: declarative.Grid{Columns: 2, Margins: declarative.Margins{Left: 10, Top: 10, Right: 10, Bottom: 10}},
 		Children: []declarative.Widget{
 			declarative.Label{AssignTo: &m.lblStatus, Text: textDisconnected,
 				Font: declarative.Font{PointSize: 15, Bold: true}, Row: 0, Column: 0, ColumnSpan: 2},

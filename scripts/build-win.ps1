@@ -5,13 +5,15 @@
 #   pwsh scripts/build-win.ps1 -SkipUpload     # 只构建 + 打包
 #
 # 产物：
-#   client-win/dist/homing-win-1.0.0-amd64.zip
-#   client-win/dist/homing-win-1.0.0-amd64.zip.sha256
+#   client-win/dist/homing-win-1.0.1-amd64.zip
+#   client-win/dist/homing-win-1.0.1-amd64.zip.sha256
 #
 # 依赖：Go 1.27（CGO_ENABLED=0）、PowerShell 5.1+；上传需要 ssh/scp 免密到 .22。
+# 注意：必须先有 exe 内嵌 manifest（Common Controls 6.0），否则 walk 创建 ToolTip 会
+# 报 "TTM_ADDTOOL failed" 直接启动失败；本脚本会自动用 rsrc 生成 rsrc_windows_amd64.syso。
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.0.1",
     [switch]$SkipUpload,
     [string]$RemoteHost = "gjl@192.168.9.22",
     [string]$RemoteDir = "/home/gjl/homing-image/client",
@@ -54,7 +56,29 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 Remove-Item $ZipPath -Force -ErrorAction SilentlyContinue
 Remove-Item $ShaPath -Force -ErrorAction SilentlyContinue
 
-# 2) 编译（纯 Go，无 cgo）
+# 2) 资源：内嵌 manifest（Common Controls 6.0）+ 图标
+#    walk 依赖 Common Controls 6；缺 manifest 时 ToolTip 初始化会失败（TTM_ADDTOOL failed）。
+#    syso 已随仓库提交，离线时即便生成失败也可继续用。
+Step "生成 Windows 资源（manifest + 图标）"
+$Manifest = Join-Path $ClientDir "cmd\homing-win\homing-win.exe.manifest"
+$IconFile = Join-Path $ClientDir "assets\homing.ico"
+$Syso = Join-Path $ClientDir "cmd\homing-win\rsrc_windows_amd64.syso"
+Push-Location $ClientDir
+try {
+    try {
+        go run github.com/akavel/rsrc@v0.10.2 -arch amd64 -manifest $Manifest -ico $IconFile -o $Syso
+        Assert-ExitCode "生成 rsrc.syso"
+    }
+    catch {
+        if (-not (Test-Path $Syso)) { throw }
+        Write-Warning "生成资源失败（离线？），沿用已有 $Syso"
+    }
+}
+finally {
+    Pop-Location
+}
+
+# 3) 编译（纯 Go，无 cgo）
 Step "编译（CGO_ENABLED=0，windows/amd64）"
 $env:CGO_ENABLED = "0"
 $env:GOOS = "windows"
@@ -75,7 +99,7 @@ finally {
     Pop-Location
 }
 
-# 3) 组包内容
+# 4) 组包内容
 Step "收集发布文件"
 Copy-Item (Join-Path $ClientDir "third_party\wintun\wintun.dll") $StageDir -Force
 Copy-Item (Join-Path $ClientDir "third_party\wintun\LICENSE.txt") (Join-Path $StageDir "wintun-LICENSE.txt") -Force
@@ -87,7 +111,7 @@ foreach ($f in $files) {
     Write-Host ("   {0,-28} {1,10:N0} 字节" -f $f.Name, $f.Length)
 }
 
-# 4) 打 zip（文件位于 zip 根目录）
+# 5) 打 zip（文件位于 zip 根目录）
 Step "打包 $ZipName"
 Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal -Force
 $hash = (Get-FileHash $ZipPath -Algorithm SHA256).Hash.ToLower()
@@ -97,7 +121,7 @@ Write-Host ("zip: {0}" -f $ZipPath)
 Write-Host ("大小: {0:N0} 字节" -f $zipSize)
 Write-Host ("SHA256: {0}" -f $hash)
 
-# 5) 上传到 .22 并做 HTTP 校验
+# 6) 上传到 .22 并做 HTTP 校验
 if ($SkipUpload) {
     Step "已跳过上传（-SkipUpload）"
     Write-Host "完成：$ZipPath"

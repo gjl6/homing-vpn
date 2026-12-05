@@ -1,4 +1,4 @@
-归途 Homing Windows 客户端 1.0.0
+归途 Homing Windows 客户端 1.0.1
 ================================
 
 一、这是什么
@@ -97,6 +97,7 @@
 6. 命令行诊断（不需要管理员权限，建议先复制 homing-win-console.exe 到主程序目录）
      homing-win-console.exe --version
      homing-win-console.exe --selftest
+     homing-win-console.exe --ui-selftest           （窗口自检：显示 2 秒后自动退出）
      homing-win-console.exe --dry-run-connect <配置.json>
      homing-win-console.exe --dry-run-connect 1        （本地第 1 份配置）
 
@@ -111,6 +112,9 @@
 
 八、版本
 --------
-1.0.0（Windows amd64，纯 Go / 无 cgo）
+1.0.1（Windows amd64，纯 Go / 无 cgo）
+  * 修复 1.0.0 在部分机器上「界面启动失败：TTM_ADDTOOL failed」的问题：
+    exe 未内嵌 Common Controls 6.0 manifest，walk 初始化系统托盘/工具提示失败；
+    1.0.1 已内嵌 manifest（并顺带修正状态卡网格布局）。
 隧道：WireGuard 用户态（wireguard-go）+ Wintun 0.14.1
 WireGuard 是 Jason A. Donenfeld 的注册商标；wintun.dll 来自 https://www.wintun.net/
