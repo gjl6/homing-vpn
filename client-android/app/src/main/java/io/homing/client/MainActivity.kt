@@ -58,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var textTraffic: TextView
     private lateinit var textDiscovery: TextView
     private lateinit var btnTunnel: MaterialButton
+    private lateinit var btnForceRebuild: MaterialButton
     private lateinit var rowProxy: LinearLayout
     private lateinit var textProxyState: TextView
     private lateinit var switchProxy: MaterialSwitch
@@ -157,6 +158,7 @@ class MainActivity : AppCompatActivity() {
         textTraffic = findViewById(R.id.textTraffic)
         textDiscovery = findViewById(R.id.textDiscovery)
         btnTunnel = findViewById(R.id.btnTunnel)
+        btnForceRebuild = findViewById(R.id.btnForceRebuild)
         rowProxy = findViewById(R.id.rowProxy)
         textProxyState = findViewById(R.id.textProxyState)
         switchProxy = findViewById(R.id.switchProxy)
@@ -175,6 +177,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnScan).setOnClickListener { showImportChooser() }
         findViewById<MaterialButton>(R.id.btnPaste).setOnClickListener { showPasteDialog() }
         btnTunnel.setOnClickListener { onTunnelButton() }
+        btnForceRebuild.setOnClickListener { confirmForceRebuild() }
         textDiscovery.setOnClickListener { queryDiscoveryForActive() }
 
         requestNotificationPermissionOnce()
@@ -371,6 +374,31 @@ class MainActivity : AppCompatActivity() {
     private fun disconnect() {
         store.wantConnected = false
         HomingService.startAction(this, HomingService.ACTION_DISCONNECT)
+    }
+
+    /**
+     * 强制重建：不改变「是否连接」，按最新配置把隧道整条 DOWN→UP 重建。
+     * 用于切网 / 公告板没变化但代理不通、探针显示无网络时手动恢复。
+     */
+    private fun confirmForceRebuild() {
+        val state = HomingState.tunnelState
+        if (state != "UP" && state != "TOGGLE") {
+            toast("隧道未连接，先点「连接」")
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("强制重建隧道")
+            .setMessage(
+                "会按最新配置断开并立即重建隧道（约 1~2 秒断流），" +
+                    "用于切网、代理不通或探针一直失败时手动恢复。继续？",
+            )
+            .setNegativeButton("取消", null)
+            .setPositiveButton("重建") { _, _ ->
+                HomingState.log("用户点「强制重建隧道」")
+                HomingService.startAction(this, HomingService.ACTION_REBUILD)
+                toast("正在强制重建隧道…")
+            }
+            .show()
     }
 
     // ---------------- 导入 ----------------
@@ -665,6 +693,7 @@ class MainActivity : AppCompatActivity() {
         }
         textDiscovery.text = manualDiscoveryText ?: serviceDiscoveryText(recovering)
         btnTunnel.text = if (up) "断开" else "连接"
+        btnForceRebuild.visibility = if (up) View.VISIBLE else View.GONE
         updateProxyRow(up, active)
 
         // 连接中的配置变化时刷新列表按钮状态

@@ -111,7 +111,18 @@ class HomingService : Service(), Tunnel {
 
     private var statsTask: ScheduledFuture<*>? = null
     private var netDebounceToken = 0L
-    private val activeNetworks = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    // ---- 底层网络环境 / 换网重建（回调在主线程，重建在 exec 单线程） ----
+    /** 当前系统里最合适的物理网络（netId 字符串）：变化即视为换网。 */
+    @Volatile private var lastBestNetwork: String? = null
+    /** 断网期间收到过断开事件，等新网络出现后要重建一次。 */
+    @Volatile private var networkLostWhileConnected = false
+    /** 最近一次因换网重建的时间（用于缩短疑似故障的宽限）。 */
+    @Volatile private var lastNetSwitchAt = 0L
+    /** 重建后等待握手验证的截止时间（到点仍无握手则再重建一次）。 */
+    @Volatile private var rebuildVerifyAt = 0L
+    /** 本轮重建后已额外重试的次数。 */
+    @Volatile private var rebuildRetries = 0
 
     private val store: ProfileStore by lazy { ProfileStore(this) }
     private val repo: ProfileRepository by lazy { ProfileRepository(this) }
@@ -119,18 +130,21 @@ class HomingService : Service(), Tunnel {
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             if (isVpnNetwork(network)) return
-            if (activeNetworks.put(network.toString(), true) != null) return
-            scheduleNetworkChange("新网络 ${describeNetwork(network)}")
+            onUnderlyingNetworkEvent("新网络 ${describeNetwork(network)}")
         }
 
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            // 只关心网络出现/消失，能力变化不重复触发
+            // 能力变化（是否已联网 / 是否验证通过）会改变“最佳物理网络”的排序，
+            // 这里统一按最佳网络是否变化来判断，避免同一个网络频繁触发重建。
+            if (isVpnNetwork(network)) return
+            onUnderlyingNetworkEvent("网络能力变化 ${describeNetwork(network)}")
         }
 
         override fun onLost(network: Network) {
             if (isVpnNetwork(network)) return
-            activeNetworks.remove(network.toString())
-            HomingState.log("底层网络断开（${describeNetwork(network)}），等待恢复")
+            // onLost 回调时 cm.allNetworks 里可能还挂着这个网络、能力也还是旧值，
+            // 这里显式把它排除，避免“Wi-Fi 已断开却仍被当成最佳网络”导致漏重建。
+            onUnderlyingNetworkEvent("网络断开 ${describeNetwork(network)}", exclude = network)
         }
     }
 
@@ -174,6 +188,10 @@ class HomingService : Service(), Tunnel {
             ACTION_SWITCH -> {
                 val ep = intent.getStringExtra(EXTRA_ENDPOINT).orEmpty().trim()
                 submit { manualSwitch(ep) }
+            }
+            ACTION_REBUILD -> {
+                startForegroundCompat("归途 · 正在强制重建", "按当前配置重建隧道…")
+                submit { forceRebuild() }
             }
             else -> HomingState.log("未知服务指令：$action")
         }
@@ -304,6 +322,12 @@ class HomingService : Service(), Tunnel {
             probeMode = 0
             clearSuspect()
             resetProbe(grace = false)
+            // 以当前物理网络为基线：之后物理网络变化才触发换网重建
+            lastBestNetwork = bestUnderlyingNetworkKey()
+            networkLostWhileConnected = false
+            lastNetSwitchAt = 0L
+            rebuildVerifyAt = 0L
+            rebuildRetries = 0
             HomingState.log("已连接「${profile.displayName()}」（Endpoint ${HomingState.endpoint.ifBlank { "未知" }}）")
             startLoops()
             updateNotification("归途 · 已连接", notificationText())
@@ -402,6 +426,7 @@ class HomingService : Service(), Tunnel {
         forceV4WhenNoLocalV6(now)
         val healthy = tunnelHealthy(now, state)
         if (healthy) onHealthy(now) else onUnhealthy(now)
+        verifyRebuildOutcome(now)
         val title = when {
             probe != null || (state != "UP" && state != "TOGGLE") -> "归途 · 恢复中"
             else -> "归途 · 已连接"
@@ -636,7 +661,7 @@ class HomingService : Service(), Tunnel {
         }
         suspectStage = 1
         suspectAt = now
-        suspectDeadline = now + probeCfg.softGraceSec * 1000L
+        suspectDeadline = now + suspectGraceMs(now)
         HomingState.log(
             "探针 ${probeFailures} 次无回包（${if (isIdleNow(now)) "空闲" else "活跃"}档），" +
                 "查公告板确认端点是否变化",
@@ -688,15 +713,16 @@ class HomingService : Service(), Tunnel {
     /** 疑似故障推进：softGrace 到期 → 重建一次；再到期 → 完整恢复。 */
     private fun advanceSuspect(now: Long) {
         if (suspectStage == 1 && now >= suspectDeadline) {
+            val graceMs = suspectGraceMs(now)
             suspectStage = 2
-            suspectDeadline = now + probeCfg.softGraceSec * 1000L
+            suspectDeadline = now + graceMs
             HomingState.recovering = true
             HomingState.recoveryNote = "正在重建隧道"
-            HomingState.log("持续 ${probeCfg.softGraceSec}s 无回包，重建一次隧道")
+            HomingState.log("持续 ${graceMs / 1000}s 无回包，重建一次隧道")
             if (now - lastRebindAt >= REBIND_MIN_GAP_MS) {
                 rebind("疑似故障：重建一次")
             } else {
-                suspectDeadline = lastRebindAt + REBIND_MIN_GAP_MS + probeCfg.softGraceSec * 1000L
+                suspectDeadline = lastRebindAt + REBIND_MIN_GAP_MS + graceMs
                 HomingState.log("距上次重建太近，等待后再试")
             }
             nextProbeAt = 0L
@@ -733,6 +759,8 @@ class HomingService : Service(), Tunnel {
         if (!ep.isNullOrBlank() && HomingState.handshakeAt > 0) lastGoodEndpoint = ep
         recoveryAttempts = 0
         nextRecoveryAt = 0L
+        rebuildRetries = 0
+        rebuildVerifyAt = 0L
         if (HomingState.recovering) {
             HomingState.recovering = false
             HomingState.recoveryNote = ""
@@ -1160,21 +1188,82 @@ class HomingService : Service(), Tunnel {
         return transport
     }
 
-    private fun scheduleNetworkChange(reason: String) {
+    /** 当前最合适的物理网络（Wi-Fi/蜂窝/以太网，排除 VPN）：变化就当作换网。 */
+    private fun bestUnderlyingNetworkKey(exclude: Network? = null): String? {
+        val networks = runCatching { cm.allNetworks }.getOrNull() ?: return null
+        var bestKey: String? = null
+        var bestScore = Int.MIN_VALUE
+        for (network in networks) {
+            if (exclude != null && network == exclude) continue
+            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            var score = 0
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 100
+            score += when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 40
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 30
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 20
+                else -> 10
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestKey = network.toString()
+            }
+        }
+        return bestKey
+    }
+
+    /**
+     * 底层物理网络事件统一入口：按「最佳物理网络」是否变化判断是否真的换网。
+     * 覆盖 Wi-Fi↔蜂窝、换 Wi-Fi、断网后恢复等所有情况，而不只是「新网络出现」。
+     */
+    private fun onUnderlyingNetworkEvent(reason: String, exclude: Network? = null) {
+        if (destroyed) return
+        val best = bestUnderlyingNetworkKey(exclude)
+        if (best == null) {
+            if (wantConnected && connectedAt > 0L) networkLostWhileConnected = true
+            if (lastBestNetwork != null) {
+                HomingState.log("底层网络不可用（$reason），等待网络恢复")
+            }
+            lastBestNetwork = null
+            return
+        }
+        val previous = lastBestNetwork
+        lastBestNetwork = best
+        if (previous == best) return
+        if (previous == null && !networkLostWhileConnected) {
+            // 刚启动时第一次拿到物理网络：不是换网，不重建
+            HomingState.log("底层网络就绪（$reason）")
+            return
+        }
+        networkLostWhileConnected = false
+        if (!wantConnected || connectedAt <= 0L) return
+        HomingState.log("检测到换网（$reason），准备重建隧道")
+        scheduleNetworkRecover(reason)
+    }
+
+    /** 换网时网络会连续抖动：防抖 2s，稳定后只重建一次。 */
+    private fun scheduleNetworkRecover(reason: String) {
         val token = System.currentTimeMillis()
         netDebounceToken = token
         main.postDelayed({
             if (netDebounceToken != token) return@postDelayed
             if (destroyed || !wantConnected) return@postDelayed
-            if (System.currentTimeMillis() - connectedAt < 4000) return@postDelayed
-            HomingState.log("检测到$reason，准备自动重连")
+            if (bestUnderlyingNetworkKey() == null) {
+                HomingState.log("换网后还没有可用网络，等网络就绪后重建")
+                networkLostWhileConnected = true
+                return@postDelayed
+            }
+            lastBestNetwork = bestUnderlyingNetworkKey()
             submit { networkRecover(reason) }
-        }, 1500)
+        }, NETWORK_CHANGE_DEBOUNCE_MS)
     }
 
     private fun networkRecover(reason: String) {
         if (!wantConnected || destroyed || cfg == null) return
-        if (System.currentTimeMillis() - lastRebindAt < 3000) return
+        val now = System.currentTimeMillis()
+        if (now - lastRebindAt < 2000) return
         // 换网后路径变了：清空端点回避表，先重建隧道；仍不通再由健康检查查公告板
         avoidUntil.clear()
         recoveryAttempts = 0
@@ -1182,20 +1271,97 @@ class HomingService : Service(), Tunnel {
         clearSuspect()
         probeMode = 0
         nextProbeAt = 0L
-        lastTrafficAt = System.currentTimeMillis()
+        lastTrafficAt = now
         activeForceUntil = lastTrafficAt + FORCE_ACTIVE_MS
         closeProbeSocket()
         val ep = currentEndpoint()
         probe = Probe(
             endpoint = ep.orEmpty(),
             previous = ep,
-            startedAt = System.currentTimeMillis(),
+            startedAt = now,
             startedHandshake = HomingState.handshakeAt,
             avoidOnFail = false,
         )
         HomingState.log("网络变化（$reason），重建隧道")
         rebind("网络切换")
+        lastNetSwitchAt = now
+        rebuildRetries = 0
+        rebuildVerifyAt = now + REBUILD_VERIFY_MS
     }
+
+    /** 手动「强制重建」：重新读取当前配置（重新解析端点）后整条重建隧道。 */
+    private fun forceRebuild() {
+        if (destroyed) return
+        if (!wantConnected || cfg == null) {
+            HomingState.log("强制重建：当前未连接，忽略")
+            return
+        }
+        val profile = connectedProfileId?.let { repo.find(it) } ?: repo.active()
+        if (profile != null) {
+            runCatching {
+                val normalized = HomingProfile.normalize(profile.raw)
+                val conf = Config.parse(ByteArrayInputStream(HomingProfile.toConf(normalized).toByteArray()))
+                if (conf.peers.isEmpty()) throw IllegalStateException("配置里没有 peer")
+                val prof = if (HomingProfile.isJson(normalized)) JSONObject(normalized) else null
+                cfg = conf
+                profileObject = prof
+                profileTextCache = normalized
+                if (prof != null) {
+                    probeCfg = HomingProfile.probe(prof)
+                    HomingState.profileName = HomingProfile.nameOf(prof).ifBlank { profile.displayName() }
+                    HomingState.endpoint = HomingProfile.peerEndpoint(prof).orEmpty()
+                    retryBaseSec = HomingProfile.discovery(prof)?.intervalSec ?: DEFAULT_RETRY_BASE_SEC
+                } else {
+                    probeCfg = HomingProfile.Probe.DEFAULT
+                    HomingState.endpoint = HomingProfile.confEndpoint(normalized).orEmpty()
+                }
+                HomingState.log("强制重建：已重新读取配置「${profile.displayName()}」")
+            }.onFailure {
+                HomingState.log("强制重建：重新读取配置失败，沿用当前配置（${it.message}）")
+            }
+        }
+        HomingState.log("手动强制重建隧道")
+        probe = null
+        clearSuspect()
+        recoveryAttempts = 0
+        nextRecoveryAt = 0L
+        nextProbeAt = 0L
+        closeProbeSocket()
+        HomingState.recovering = true
+        HomingState.recoveryNote = "正在强制重建"
+        rebind("手动强制重建")
+        lastNetSwitchAt = System.currentTimeMillis()
+        rebuildRetries = 0
+        rebuildVerifyAt = System.currentTimeMillis() + REBUILD_VERIFY_MS
+    }
+
+    /** 重建后 12s 仍没有握手：再重建一次（最多 2 次），之后交给常规健康恢复。 */
+    private fun verifyRebuildOutcome(now: Long) {
+        if (rebuildVerifyAt <= 0L || now < rebuildVerifyAt) return
+        rebuildVerifyAt = 0L
+        if (!wantConnected || destroyed) return
+        val hs = HomingState.handshakeAt
+        if (hs > 0L && hs >= connectedAt - 1_000L) {
+            if (rebuildRetries > 0) HomingState.log("重建后已恢复握手")
+            rebuildRetries = 0
+            return
+        }
+        if (rebuildRetries >= MAX_POST_REBUILD_RETRIES) {
+            HomingState.log("重建后仍没有握手，交给健康检查继续恢复")
+            return
+        }
+        rebuildRetries++
+        HomingState.log(
+            "重建后 ${(now - connectedAt) / 1000}s 仍没有握手，再重建一次（第 $rebuildRetries 次）",
+        )
+        rebind("重建后仍无握手，重试")
+        rebuildVerifyAt = System.currentTimeMillis() + REBUILD_VERIFY_MS
+    }
+
+    /** 换网后 3 分钟内，疑似故障的宽限从 softGrace 缩短到 12s，尽快重建一次。 */
+    private fun suspectGraceMs(now: Long): Long =
+        if (now - lastNetSwitchAt in 0L..NET_SWITCH_WINDOW_MS) NET_SWITCH_SOFT_GRACE_MS
+        else probeCfg.softGraceSec * 1000L
 
     // ---------------- 通知 ----------------
 
@@ -1247,6 +1413,11 @@ class HomingService : Service(), Tunnel {
             Intent(this, HomingService::class.java).setAction(ACTION_DISCONNECT),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val rebuildIntent = PendingIntent.getService(
+            this, 2,
+            Intent(this, HomingService::class.java).setAction(ACTION_REBUILD),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentTitle(title)
@@ -1256,6 +1427,7 @@ class HomingService : Service(), Tunnel {
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setContentIntent(openIntent)
+            .addAction(0, "重建", rebuildIntent)
             .addAction(0, "断开", disconnectIntent)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
@@ -1304,10 +1476,24 @@ class HomingService : Service(), Tunnel {
         /** 探针启动宽限：刚连上/刚切换端点时给 VPN 一点时间。 */
         private const val PROBE_START_GRACE_MS = 10_000L
 
+        /** 换网防抖：网络切换过程中会连续抖动，稳定 2s 后再重建。 */
+        private const val NETWORK_CHANGE_DEBOUNCE_MS = 2_000L
+
+        /** 换网/手动重建后等握手的验证窗口；到点仍无握手就再重建一次。 */
+        private const val REBUILD_VERIFY_MS = 12_000L
+
+        /** 重建后最多再额外重试几次（避免无网时无限重建）。 */
+        private const val MAX_POST_REBUILD_RETRIES = 2
+
+        /** 换网后 3 分钟内，疑似故障宽限缩短到 12s（尽快重建）。 */
+        private const val NET_SWITCH_SOFT_GRACE_MS = 12_000L
+        private const val NET_SWITCH_WINDOW_MS = 180_000L
+
         const val ACTION_CONNECT = "io.homing.client.action.CONNECT"
         const val ACTION_DISCONNECT = "io.homing.client.action.DISCONNECT"
         const val ACTION_REFRESH = "io.homing.client.action.REFRESH"
         const val ACTION_SWITCH = "io.homing.client.action.SWITCH"
+        const val ACTION_REBUILD = "io.homing.client.action.REBUILD"
         const val EXTRA_PROFILE_ID = "profile_id"
         const val EXTRA_ENDPOINT = "endpoint"
 
