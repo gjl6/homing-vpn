@@ -443,10 +443,9 @@ class HomingService : Service(), Tunnel {
         if (probe != null) return // 正在验证候选端点，交给验证流程
         val ep = HomingState.endpoint
         if (ep.isBlank() || !TxtResolver.isIPv6Endpoint(ep)) return
-        if (!HomingState.recovering && suspectStage == 0) {
-            // 健康时不频繁动配置：30s 最多检查/切换一次
-            if (now - v6MismatchAt < 30_000L) return
-        }
+        // 健康时 30s 才检查一次；恢复中放宽到 10s，避免每个 tick 都查公告板（DNS 会被刷爆）
+        val minGap = if (!HomingState.recovering && suspectStage == 0) 30_000L else 10_000L
+        if (v6MismatchAt > 0L && now - v6MismatchAt < minGap) return
         if (TxtResolver.deviceHasGlobalV6(this)) return
         v6MismatchAt = now
         if (profileObject == null) {
@@ -457,7 +456,8 @@ class HomingService : Service(), Tunnel {
         doDiscovery(apply = true, source = "v6-mismatch", force = true)
     }
 
-    private fun notificationText(): String {        val sb = StringBuilder()
+    private fun notificationText(): String {
+        val sb = StringBuilder()
         sb.append("Endpoint ").append(HomingState.endpoint.ifBlank { "未知" })
         val ago = HomingState.handshakeAgoSec()
         sb.append(" · 握手 ").append(if (ago >= 0) "${ago}s 前" else "等待中")
