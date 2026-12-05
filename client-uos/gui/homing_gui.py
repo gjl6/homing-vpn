@@ -407,8 +407,13 @@ class HomingApp(Gtk.Window):
         self._btn_disconnect = Gtk.Button(label="断开")
         self._btn_disconnect.connect("clicked", self._on_disconnect_clicked)
         self._btn_disconnect.set_sensitive(False)
+        self._btn_rebuild = Gtk.Button(label="强制重建")
+        self._btn_rebuild.set_tooltip_text("按当前网络断开并立即重建隧道（约 1~2 秒断流）")
+        self._btn_rebuild.connect("clicked", self._on_rebuild_clicked)
+        self._btn_rebuild.set_sensitive(False)
         btn_box.pack_start(self._btn_connect, False, False, 0)
         btn_box.pack_start(self._btn_disconnect, False, False, 0)
+        btn_box.pack_start(self._btn_rebuild, False, False, 0)
         grid.attach(btn_box, 0, len(rows), 2, 1)
 
         # 开机自动连接开关（systemd 单元，授权一次长期有效）
@@ -614,6 +619,9 @@ class HomingApp(Gtk.Window):
             bool(self._current_path) and not running and not self._busy and self._helper_ok
         )
         self._btn_disconnect.set_sensitive(running and not self._busy and self._helper_ok)
+        # 与 Android 2.4.2 一致：「强制重建」只在隧道运行时显示
+        self._btn_rebuild.set_visible(running)
+        self._btn_rebuild.set_sensitive(running and not self._busy and self._helper_ok)
         if data:
             self._lbl_profile_name.set_text(data.get("name") or "-")
         else:
@@ -901,6 +909,26 @@ class HomingApp(Gtk.Window):
             self._log("已断开：%s" % (out or "隧道已清理"))
         else:
             self._log("断开失败（退出码 %d）：%s" % (rc, err or out))
+        self._tick()
+        self._update_profile_widgets()
+
+    def _on_rebuild_clicked(self, _btn):
+        """强制重建：走 pkexec helper rebuild（控制 socket 通知守护进程整条重建）。"""
+        self._busy = True
+        self._set_state_label("正在重建…", "busy")
+        self._update_profile_widgets()
+        argv = [PKEXEC, HELPER, "rebuild"]
+        self._log("$ " + " ".join(argv))
+        self._run_async(argv, self._after_rebuild)
+
+    def _after_rebuild(self, rc, out, err):
+        self._busy = False
+        if rc == 0:
+            self._log("已强制重建：%s" % (out or "隧道已按当前网络重建"))
+        elif rc in (126, 127):
+            self._log("已取消授权或授权失败（退出码 %d）：%s" % (rc, err or out))
+        else:
+            self._log("强制重建失败（退出码 %d）：%s" % (rc, err or out))
         self._tick()
         self._update_profile_widgets()
 

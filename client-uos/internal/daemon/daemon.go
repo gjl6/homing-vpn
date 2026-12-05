@@ -1,9 +1,12 @@
 // Package daemon 是隧道建立后的常驻循环：
 //
 //	每 2 秒写一次状态文件（给 GUI 读）、跑隧道内 UDP 探针（活跃/空闲两档）；
+//	每 2 秒检查一次物理网络签名（默认路由 + 全局接口地址），换网后整条重建隧道
+//	（2.1.2 对齐 Android 2.4.2：2s 防抖 + 10s 最小间隔 + 失败 5s 重试）；
 //	任意一次探针没回包 → 先查 DNS TXT 公告板：端点变了立即热换，没变继续快探；
 //	宽限期后才尝试重建/轮换端点（2.3.6 与 Android 客户端一致的软恢复策略）；
-//	同时在 /run/homing/control.sock 上提供服务（用户态后端只能由本进程操作）。
+//	同时在 /run/homing/control.sock 上提供服务（用户态后端只能由本进程操作，
+//	手动「强制重建」也走这里，由主循环执行以避免与探针/状态机并发）。
 //
 // 日志原则：所有关键动作都同时 log.Printf 到 /var/log/homing/homing.log 和
 // status.json 的 events（GUI 直接显示），这样“连上了但没网”这类问题一眼能看出卡在哪。
@@ -16,9 +19,12 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,10 +37,18 @@ const maxEvents = 80
 
 // 与 Android 2.3.6 对齐的常量
 const (
-	trafficActiveBytes = 1024              // 2s 内 ≥1KB 才算「有流量」（忽略 keepalive/探针自身）
-	forceActiveDur     = 60 * time.Second  // 刚连接/切网/重建后强制活跃档
-	txtQueryMinGap     = 10 * time.Second  // 疑似故障时公告板查询节流
-	probeStartGrace    = 10 * time.Second  // 刚连接/刚重建不判故障
+	trafficActiveBytes = 1024             // 2s 内 ≥1KB 才算「有流量」（忽略 keepalive/探针自身）
+	forceActiveDur     = 60 * time.Second // 刚连接/切网/重建后强制活跃档
+	txtQueryMinGap     = 10 * time.Second // 疑似故障时公告板查询节流
+	probeStartGrace    = 10 * time.Second // 刚连接/刚重建不判故障
+)
+
+// 2.1.2 换网自动重建（对齐 Android 2.4.2）：
+const (
+	netDebounce      = 2 * time.Second        // 换网时网络会连续抖动：签名稳定 2s 后才重建
+	netRebuildMinGap = 10 * time.Second       // 两次整条重建的最小间隔，避免风暴
+	netRebuildRetry  = 5 * time.Second        // 重建失败后 5s 重试，直到成功或再次换网
+	netDebounceSlack = 250 * time.Millisecond // 检测 tick 与防抖窗口同为 2s，留一点调度余量
 )
 
 // Runner 守护进程状态。
@@ -65,7 +79,8 @@ type Runner struct {
 
 	// ---- 2.3.6 探针节流 / 疑似故障（只在主循环里读写） ----
 	probeCfg           profile.Probe
-	probeCh            chan bool
+	probeCh            chan probeResult
+	probeSeq           uint64 // 探针代次：重建后作废旧网络上的在途结果
 	probeInFlight      bool
 	probeNextAt        time.Time
 	probeMode          string // active | idle | suspect
@@ -81,22 +96,63 @@ type Runner struct {
 	suspectDeadline    time.Time
 	lastTxtQuery       time.Time
 	recovering         bool
+
+	// ---- 2.1.2 换网检测 / 整条重建（只在主循环里读写） ----
+	opts tunnel.Options // 重建时沿用首次建隧道的后端选择（用户态/内核保持一致）
+
+	netRouteSig      string    // 已生效基线的默认路由签名（已剔除隧道接口与易变字段）
+	netAddrSig       string    // 已生效基线的全局地址签名
+	netSigReady      bool      // 是否已记录基线（首次记录不算换网）
+	netPendingRoute  string    // 防抖中的新默认路由签名
+	netPendingAddr   string    // 防抖中的新地址签名
+	netPendingAt     time.Time // 首次发现变化的时刻；连续变化会重置
+	netLastRebuild   time.Time // 上次开始重建的时刻（最小间隔用）
+	netRetryAt       time.Time // 重建失败后的下次重试时刻（零值=没有待重试）
+	netNoRouteLogged bool      // 「当前没有默认路由」是否已记过日志
+
+	// 手动「强制重建」：控制 socket 收到请求后投递给主循环执行，
+	// 避免与探针/健康检查并发改共享状态。缓冲 4 个，防止 socket 线程卡住。
+	rebuildCh chan rebuildRequest
+
+	// 保护 Tunnel 指针替换：控制 socket 的回调在独立 goroutine 里读 Tunnel，
+	// 主循环重建时会整体替换它（用户态后端的旧设备已关闭）。
+	tunnelMu sync.Mutex
+
+	// 单元测试注入点（生产代码保持 nil：用真实 ip 命令 / 真实重建）。
+	networkSigFn func() (routeSig, addrSig string, hasDefault, ok bool)
+	rebuildFn    func(reason string) error
+}
+
+// probeResult 一次探针结果；seq 用来丢弃重建前旧隧道上的在途结果。
+type probeResult struct {
+	ok  bool
+	seq uint64
+}
+
+// rebuildRequest 一次手动强制重建请求（控制 socket -> 主循环）。
+type rebuildRequest struct {
+	reason string
+	done   chan error
 }
 
 // Run 进入常驻循环（前台运行，由 up --daemon 的父进程 fork 出来）。
-func Run(t *tunnel.Tunnel, p *profile.Profile, profileName string) error {
+// opts 与首次建隧道时一致：重建时沿用同样的后端选择（用户态/内核），
+// 否则用户态设备无法在同进程内重建、或内核模块缺失时重建失败。
+func Run(t *tunnel.Tunnel, p *profile.Profile, profileName string, opts tunnel.Options) error {
 	now := time.Now()
 	r := &Runner{
 		Tunnel:      t,
 		Profile:     p,
 		ProfileName: profileName,
+		opts:        opts,
 		disc: tunnel.DiscoveryStatus{
 			Enabled:    p.Discovery.Enabled,
 			Record:     p.Discovery.Record,
 			AutoFollow: p.Discovery.AutoFollow,
 		},
 		probeCfg:         p.Probe,
-		probeCh:          make(chan bool, 4),
+		probeCh:          make(chan probeResult, 4),
+		rebuildCh:        make(chan rebuildRequest, 4),
 		lastTrafficAt:    now,
 		activeForceUntil: now.Add(forceActiveDur),
 	}
@@ -142,17 +198,22 @@ func Run(t *tunnel.Tunnel, p *profile.Profile, profileName string) error {
 	// 先把“已连接”状态写出去，GUI 才能立刻看到
 	r.writeStatus()
 
-	// 控制 socket：热换端点 / 查状态（用户态后端必须走这里）
+	// 控制 socket：热换端点 / 查状态 / 手动强制重建（用户态后端必须走这里）
 	listener, err := ServeControl(
 		func() *tunnel.Status { return r.snapshot() },
 		func(endpoint string, peerIndex int) (string, error) {
-			applied, err := r.Tunnel.SetEndpoint(endpoint, peerIndex)
+			tun := r.currentTunnel()
+			if tun == nil {
+				return "", fmt.Errorf("隧道未运行")
+			}
+			applied, err := tun.SetEndpoint(endpoint, peerIndex)
 			if err == nil {
 				r.event("手动热换端点 → %s", applied)
 				r.afterEndpointSwitch(applied)
 			}
 			return applied, err
 		},
+		func(reason string) error { return r.requestRebuild(reason) },
 		t.Kind,
 	)
 	if err != nil {
@@ -198,15 +259,24 @@ func Run(t *tunnel.Tunnel, p *profile.Profile, profileName string) error {
 		case s := <-sigCh:
 			r.event("收到信号 %v，拆隧道退出", s)
 			return r.shutdown()
-		case ok := <-r.probeCh:
-			r.onProbeResult(ok, time.Now())
+		case res := <-r.probeCh:
+			r.onProbeResult(res, time.Now())
 			r.writeStatus()
+		case req := <-r.rebuildCh:
+			req.done <- r.performRebuild(req.reason)
 		case <-statusTicker.C:
-			if !tunnel.KernelInterfaceExists() {
-				r.event("接口 %s 已不存在（被外部拆除？），退出", tunnel.Iface)
-				return r.shutdown()
-			}
 			now := time.Now()
+			// 换网检测/整条重建必须放在最前面：重建期间接口会短暂消失，
+			// 重建失败时接口也可能暂时不存在（等 5s 重试），不能误判成「被外部拆除」退出。
+			r.checkNetworkChange(now)
+			if !tunnel.KernelInterfaceExists() {
+				if r.netRetryAt.IsZero() {
+					r.event("接口 %s 已不存在（被外部拆除？），退出", tunnel.Iface)
+					return r.shutdown()
+				}
+				r.writeStatus()
+				continue
+			}
 			st := r.snapshot()
 			r.updateTraffic(st, now)
 			r.updateProbeMode(now)
@@ -244,9 +314,25 @@ func (r *Runner) shutdown() error {
 
 // snapshot 返回带探针信息的运行状态（控制 socket 与状态文件共用）。
 func (r *Runner) snapshot() *tunnel.Status {
-	st := r.Tunnel.Snapshot(r.ProfileName, r.disc)
+	tun := r.currentTunnel()
+	st := tun.Snapshot(r.ProfileName, r.disc)
 	st.Probe = r.probeStatus()
 	return st
+}
+
+// currentTunnel 取当前隧道实例（控制 socket 的回调在独立 goroutine 里读，
+// 主循环重建时会整体替换指针，这里用锁保护）。
+func (r *Runner) currentTunnel() *tunnel.Tunnel {
+	r.tunnelMu.Lock()
+	defer r.tunnelMu.Unlock()
+	return r.Tunnel
+}
+
+// setTunnel 替换当前隧道实例（仅在主循环里调用）。
+func (r *Runner) setTunnel(t *tunnel.Tunnel) {
+	r.tunnelMu.Lock()
+	r.Tunnel = t
+	r.tunnelMu.Unlock()
 }
 
 func (r *Runner) writeStatus() {
@@ -340,12 +426,15 @@ func (r *Runner) scheduleProbe(now time.Time) {
 	}
 	interval := r.currentProbeInterval(now)
 	r.probeNextAt = now.Add(time.Duration(interval) * time.Second)
+	r.probeSeq++
+	seq := r.probeSeq
 	r.probeInFlight = true
 	go func() {
 		ok := r.probeOnce()
 		// 阻塞发送（带缓冲）以保证 probeInFlight 一定会被主循环复位；
 		// 之前用 default 丢弃结果会导致 probeInFlight 永远为 true、探针停摆。
-		r.probeCh <- ok
+		// 重建时主循环会 abortProbe（递增 seq + 清空滞留结果），旧结果按 seq 丢弃。
+		r.probeCh <- probeResult{ok: ok, seq: seq}
 	}()
 }
 
@@ -369,8 +458,12 @@ func (r *Runner) probeOnce() bool {
 	return true
 }
 
-func (r *Runner) onProbeResult(ok bool, now time.Time) {
+func (r *Runner) onProbeResult(res probeResult, now time.Time) {
+	if res.seq != r.probeSeq {
+		return // 重建/手动切换前发出的旧探针结果，不代表当前隧道，直接丢弃
+	}
 	r.probeInFlight = false
+	ok := res.ok
 	if ok {
 		r.lastProbeReply = now
 		if !r.probeEverSucceeded {
@@ -567,6 +660,338 @@ func (r *Runner) afterEndpointSwitch(endpoint string) {
 	r.probeEverSucceeded = false
 	r.connectStart = time.Now()
 	r.handshakeSeen = false
+}
+
+// ---------------- 2.1.2 换网检测 / 整条重建（对齐 Android 2.4.2） ----------------
+
+// networkSignature 采集「物理网络」签名：
+//
+//	ip -o route show default      （默认路由：换 Wi-Fi/换网线/换网关时变化）
+//	ip -o addr show scope global  （全局接口地址：换网段/DHCP 换地址时变化）
+//
+// 必须剔除隧道接口 homing0：隧道自己建/拆接口、加策略路由会改这两条输出，
+// 不剔除就等于「自己改网络 → 自己判定换网 → 又重建」的死循环。
+// 返回 ok=false 表示 ip 命令临时不可用，本轮跳过（不能当成「没网」）。
+func networkSignature() (routeSig, addrSig string, hasDefault, ok bool) {
+	routeOut, err := ipOutput("-o", "route", "show", "default")
+	if err != nil {
+		return "", "", false, false
+	}
+	addrOut, err := ipOutput("-o", "addr", "show", "scope", "global")
+	if err != nil {
+		return "", "", false, false
+	}
+	routeSig, addrSig, hasDefault = signatureFromOutputs(routeOut, addrOut)
+	return routeSig, addrSig, hasDefault, true
+}
+
+// signatureFromOutputs 把 ip 命令输出整理成可比较的签名（抽出来方便单元测试）。
+func signatureFromOutputs(routeOut, addrOut string) (routeSig, addrSig string, hasDefault bool) {
+	routeSig = normalizeIPLines(routeOut, tunnel.Iface)
+	addrSig = normalizeIPLines(addrOut, tunnel.Iface)
+	return routeSig, addrSig, routeSig != ""
+}
+
+// ipOutput 执行 ip 命令并返回 stdout。
+func ipOutput(args ...string) (string, error) {
+	out, err := exec.Command("ip", args...).Output()
+	return string(out), err
+}
+
+// networkSignature 是真实采集的包装；单元测试可通过 networkSigFn 替换。
+func (r *Runner) networkSignature() (routeSig, addrSig string, hasDefault, ok bool) {
+	if r.networkSigFn != nil {
+		return r.networkSigFn()
+	}
+	return networkSignature()
+}
+
+// rebuild 是整条重建的包装；单元测试可通过 rebuildFn 替换（避免在测试机上真的动网络）。
+func (r *Runner) rebuild(reason string) error {
+	if r.rebuildFn != nil {
+		return r.rebuildFn(reason)
+	}
+	return r.rebuildTunnel(reason)
+}
+
+// normalizeIPLines 把 `ip -o ...` 输出整理成稳定签名：
+//   - 去掉隧道接口 homing0 的行（隧道自己不算「换网」）；
+//   - 去掉 valid_lft / preferred_lft / expires 这类每秒都在递减的字段，
+//     否则签名每 2 秒都不一样，会不停触发重建；
+//   - 去掉 `ip -o` 输出的反斜杠续行符，压成单空格并按行排序，
+//     避免输出顺序抖动造成误判。
+func normalizeIPLines(out, excludeIface string) string {
+	var lines []string
+	for _, raw := range strings.Split(out, "\n") {
+		fields := strings.Fields(strings.TrimSpace(raw))
+		if len(fields) == 0 {
+			continue
+		}
+		if excludeIface != "" && lineTouchesIface(fields, excludeIface) {
+			continue
+		}
+		kept := make([]string, 0, len(fields))
+		skipNext := false
+		for _, f := range fields {
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if f == "\\" {
+				continue // `ip -o` 的续行分隔符
+			}
+			f = strings.TrimSuffix(f, "\\")
+			if f == "" {
+				continue
+			}
+			switch f {
+			case "valid_lft", "preferred_lft", "expires":
+				skipNext = true
+				continue
+			}
+			kept = append(kept, f)
+		}
+		if len(kept) > 0 {
+			lines = append(lines, strings.Join(kept, " "))
+		}
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, "\n")
+}
+
+// lineTouchesIface 判断一行 ip 输出是否属于指定接口（兼容 "dev X" 与 `ip -o` 的 "X\" 写法）。
+func lineTouchesIface(fields []string, iface string) bool {
+	for i, f := range fields {
+		if strings.TrimSuffix(f, "\\") == iface {
+			return true
+		}
+		if f == "dev" && i+1 < len(fields) && strings.TrimSuffix(fields[i+1], "\\") == iface {
+			return true
+		}
+	}
+	return false
+}
+
+// describeNetworkChange 生成换网原因（写进 events，便于用户判断卡在哪）。
+func describeNetworkChange(oldRoute, oldAddr, newRoute, newAddr string) string {
+	var parts []string
+	if oldRoute != newRoute {
+		parts = append(parts, "默认路由变化")
+	}
+	if oldAddr != newAddr {
+		parts = append(parts, "接口地址变化")
+	}
+	if len(parts) == 0 {
+		return "网络变化"
+	}
+	return strings.Join(parts, "、")
+}
+
+// summarizeNetworkSignature 生成一行可读的签名摘要（记录基线时打日志用）。
+func summarizeNetworkSignature(routeSig, addrSig string) string {
+	defaultRoute := "(无默认路由)"
+	if routeSig != "" {
+		defaultRoute = strings.SplitN(routeSig, "\n", 2)[0]
+	}
+	addrCount := 0
+	if addrSig != "" {
+		addrCount = len(strings.Split(addrSig, "\n"))
+	}
+	return fmt.Sprintf("默认路由：%s；全局地址 %d 个", defaultRoute, addrCount)
+}
+
+// checkNetworkChange 每 2s 调一次：网络签名变化 → 2s 防抖 → 整条重建隧道。
+// 规则（与 Android 2.4.2 对齐）：
+//   - 无默认路由：等待网络恢复，不重建；
+//   - 签名首次记录不算变化（避免启动即重建）；
+//   - 网络连续抖动会重置 2s 计时，稳定后只重建一次；
+//   - 两次重建间隔至少 10s，避免风暴；
+//   - 重建失败 5s 后重试，直到成功或再次换网。
+func (r *Runner) checkNetworkChange(now time.Time) {
+	routeSig, addrSig, hasDefault, ok := r.networkSignature()
+	if !ok {
+		return // ip 命令临时失败：跳过本轮，别误判成没网
+	}
+	if !hasDefault {
+		if !r.netNoRouteLogged {
+			r.netNoRouteLogged = true
+			r.event("当前网络没有默认路由，等待网络恢复后再重建隧道")
+		}
+		return
+	}
+	r.netNoRouteLogged = false
+
+	if !r.netSigReady {
+		// 首次记录基线：不算换网，不重建
+		r.netRouteSig, r.netAddrSig = routeSig, addrSig
+		r.netSigReady = true
+		r.event("网络签名基线：%s", summarizeNetworkSignature(routeSig, addrSig))
+		return
+	}
+
+	if routeSig != r.netRouteSig || addrSig != r.netAddrSig {
+		// 还没稳定：每次变化都重置 2s 防抖计时
+		if r.netPendingAt.IsZero() || routeSig != r.netPendingRoute || addrSig != r.netPendingAddr {
+			r.netPendingRoute, r.netPendingAddr = routeSig, addrSig
+			r.netPendingAt = now
+		}
+		// 换网优先：取消上一次重建失败的定时重试，等新签名稳定后再重建
+		r.netRetryAt = time.Time{}
+	} else if !r.netPendingAt.IsZero() {
+		// 抖动后签名又回到基线：取消待定重建
+		r.netPendingAt = time.Time{}
+	}
+
+	// 上次重建失败：到点重试（重建失败后接口可能暂时不存在，主循环不会退出）
+	if !r.netRetryAt.IsZero() && !now.Before(r.netRetryAt) {
+		r.netRetryAt = time.Time{}
+		_ = r.rebuild("上次重建未成功，重试")
+		return
+	}
+
+	if r.netPendingAt.IsZero() {
+		return
+	}
+	if now.Sub(r.netPendingAt)+netDebounceSlack < netDebounce {
+		return // 防抖窗口未满
+	}
+	if now.Sub(r.netLastRebuild) < netRebuildMinGap {
+		return // 离上次重建太近：保持待定，等最小间隔满足后再重建
+	}
+	reason := describeNetworkChange(r.netRouteSig, r.netAddrSig, r.netPendingRoute, r.netPendingAddr)
+	r.netRouteSig, r.netAddrSig = r.netPendingRoute, r.netPendingAddr
+	r.netPendingAt = time.Time{}
+	r.event("检测到换网（%s），重建隧道", reason)
+	_ = r.rebuild(reason)
+}
+
+// rebuildTunnel 整条重建隧道（自动换网 / 手动强制重建共用）：
+// Tunnel.Down() → 300ms → tunnel.Up(profile, opts) → 替换 Tunnel、重置探针/疑似故障/候选等状态
+// → refreshDiscovery → writeStatus。Up 失败时记 5s 后重试，由主循环驱动，不阻塞控制 socket。
+func (r *Runner) rebuildTunnel(reason string) error {
+	r.netLastRebuild = time.Now()
+	r.netRetryAt = time.Time{}
+	r.connectStart = time.Now()
+	r.event("重建隧道（%s）", reason)
+
+	old := r.currentTunnel()
+	if old != nil {
+		if err := old.Down(); err != nil {
+			r.event("拆除旧隧道时出错（继续重建）: %v", err)
+		}
+	}
+	// 旧隧道已拆：作废在途/滞留的探针结果，别让旧网络的结论污染新隧道
+	r.abortProbe()
+	time.Sleep(300 * time.Millisecond)
+
+	nt, err := tunnel.Up(r.Profile, r.opts)
+	if err != nil {
+		r.netRetryAt = time.Now().Add(netRebuildRetry)
+		r.probeNextAt = r.netRetryAt
+		r.event("重建失败：%v（%d 秒后重试）", err, int(netRebuildRetry.Seconds()))
+		r.writeStatus()
+		return err
+	}
+
+	r.setTunnel(nt)
+	now := time.Now()
+	r.resetAfterRebuild(now)
+	// 重建完成后以「当前网络」为新基线；否则重建期间网络再抖一下会被误判成新的一次换网
+	if routeSig, addrSig, has, ok := r.networkSignature(); ok && has {
+		r.netRouteSig, r.netAddrSig, r.netSigReady = routeSig, addrSig, true
+	}
+	r.netPendingAt = time.Time{}
+	r.event("隧道已按当前网络重建（backend=%s，endpoint=%s）", nt.Kind, r.currentEndpoint())
+	if r.Profile.Discovery.Enabled {
+		r.refreshDiscovery(false)
+	} else {
+		r.writeStatus()
+	}
+	return nil
+}
+
+// performRebuild 在主循环里执行手动强制重建（控制 socket 请求投递过来的）。
+func (r *Runner) performRebuild(reason string) error {
+	if reason == "" {
+		reason = "手动强制重建"
+	}
+	r.event("收到手动强制重建请求")
+	if err := r.rebuild(reason); err != nil {
+		return fmt.Errorf("重建失败：%w", err)
+	}
+	return nil
+}
+
+// requestRebuild 控制 socket 的 goroutine 用：把请求投递给主循环并等待结果。
+// 重建必须回主循环做——探针结果、健康检查、状态文件都只在主循环里改，
+// 直接在这里重建会与 tick 并发改共享字段。
+func (r *Runner) requestRebuild(reason string) error {
+	req := rebuildRequest{reason: reason, done: make(chan error, 1)}
+	select {
+	case r.rebuildCh <- req:
+	case <-time.After(3 * time.Second):
+		return fmt.Errorf("守护进程忙，重建请求未被受理")
+	}
+	select {
+	case err := <-req.done:
+		return err
+	case <-time.After(90 * time.Second):
+		return fmt.Errorf("等待重建结果超时")
+	}
+}
+
+// abortProbe 作废在途/滞留的探针结果（递增代次 + 清空缓冲）。
+// 重建期间旧隧道上的探针可能正好返回，结果不能用来判定新隧道健康。
+func (r *Runner) abortProbe() {
+	r.probeSeq++
+	r.probeInFlight = false
+drain:
+	for {
+		select {
+		case <-r.probeCh:
+		default:
+			break drain
+		}
+	}
+}
+
+// resetAfterRebuild 重建成功后重置全部健康状态：新隧道等于一次「刚连接」。
+func (r *Runner) resetAfterRebuild(now time.Time) {
+	r.abortProbe()
+	r.probeFailures = 0
+	r.probeEverSucceeded = false
+	r.probeNextAt = now.Add(probeStartGrace)
+	r.probeMode = ""
+	r.lastProbeReply = time.Time{}
+	r.suspectStage = 0
+	r.suspectAt = time.Time{}
+	r.suspectDeadline = time.Time{}
+	r.recovering = false
+	r.lastTxtQuery = time.Time{}
+	r.handshakeSeen = false
+	r.lastNoHandshakeLog = time.Time{}
+	r.lastLossLog = time.Time{}
+	r.connectStart = now
+	r.lastTrafficAt = now
+	r.activeForceUntil = now.Add(forceActiveDur)
+	r.lastRxBytes, r.lastTxBytes = 0, 0
+	r.lastRotate = time.Time{}
+	r.lastProbe = time.Time{}
+	r.lastV6WarnAt = time.Time{}
+	r.v6CheckedAt = time.Time{} // 网络变了：重新判断本机有没有公网 IPv6
+	// 候选端点回到配置里的初始列表；发现到的新端点由 refreshDiscovery 重新并入
+	r.candidates = r.Profile.CandidateEndpoints()
+	r.candIdx = 0
+	if !r.hasLocalIPv6(now) {
+		kept := r.candidates[:0]
+		for _, ep := range r.candidates {
+			if discovery.EndpointIsIPv6(ep) {
+				continue
+			}
+			kept = append(kept, ep)
+		}
+		r.candidates = kept
+	}
 }
 
 // queryDiscoveryForSuspect 疑似故障时查公告板：变了就热换，没变继续快探。

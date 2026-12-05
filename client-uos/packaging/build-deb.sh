@@ -6,7 +6,7 @@ set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-VERSION=${VERSION:-2.1.0}
+VERSION=${VERSION:-2.1.2}
 DIST=${DIST:-$ROOT/dist}
 ARCHS=${ARCHS:-"amd64 arm64"}
 

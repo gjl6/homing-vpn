@@ -2,10 +2,11 @@
 //
 // GUI 不直接碰网络，所有需要 root 的操作都通过 `pkexec homing-helper ...` 完成：
 //
-//	up --daemon --profile <profile.json>   建隧道并常驻（自动跟随 DNS TXT 端点）
+//	up --daemon --profile <profile.json>   建隧道并常驻（自动跟随 DNS TXT 端点、换网自动重建）
 //	down                                   拆隧道
 //	status                                 当前状态 JSON
 //	set-endpoint <host:port>               热换对端端点（不重建隧道）
+//	rebuild                                按当前网络强制整条重建隧道
 //	discover --profile <path>              查询 TXT 公告板（不需要 root）
 //	parse-conf                             把 .conf 转成 profile JSON（不需要 root）
 //	diagnose                               环境自检（内核是否支持 隧道 等）
@@ -33,7 +34,7 @@ import (
 	"homing/client/internal/tunnel"
 )
 
-const version = "2.1.1"
+const version = "2.1.2"
 
 func main() {
 	tunnel.SetVersion(version)
@@ -59,6 +60,8 @@ func main() {
 		code = cmdDiscover(args)
 	case "set-endpoint":
 		code = cmdSetEndpoint(args)
+	case "rebuild":
+		code = cmdRebuild()
 	case "autostart":
 		code = cmdAutostart(args)
 	case "diagnose":
@@ -82,6 +85,7 @@ func usage() {
   homing-helper down                                                 断开并清理
   homing-helper status                                               打印状态 JSON
   homing-helper set-endpoint <host:port>                             热换对端端点
+  homing-helper rebuild                                              按当前网络强制整条重建隧道
   homing-helper discover --profile <path>                            查询端点公告板（JSON）
   homing-helper parse-conf [--name=名字]                             stdin 的 .conf -> profile JSON
   homing-helper autostart status                                     查看开机自启状态（JSON）
@@ -212,7 +216,7 @@ func cmdUp(args []string) int {
 		return fail("%v", err)
 	}
 	fmt.Printf("隧道已建立：backend=%s iface=%s\n", t.Kind, tunnel.Iface)
-	if err := daemon.Run(t, p, p.Name); err != nil {
+	if err := daemon.Run(t, p, p.Name, opts); err != nil {
 		return fail("%v", err)
 	}
 	return 0
@@ -399,6 +403,28 @@ func cmdSetEndpoint(args []string) int {
 		return 0
 	}
 	return fail("隧道未运行，无法热换端点")
+}
+
+// cmdRebuild 手动「强制重建」：按当前网络把整条隧道拆掉重建（约 1~2 秒断流）。
+// 必须走控制 socket：用户态后端只能由守护进程操作；内核后端也要让守护进程
+// 重置探针/候选等状态，否则两边状态会打架。
+func cmdRebuild() int {
+	if !requireRoot() {
+		return 1
+	}
+	resp, err := daemon.Call(daemon.Request{Cmd: "rebuild"})
+	if err != nil || resp == nil {
+		return fail("隧道未运行，无法强制重建（%v）；请先连接", err)
+	}
+	if !resp.OK {
+		return fail("%s", resp.Error)
+	}
+	if resp.Message != "" {
+		fmt.Println(resp.Message)
+	} else {
+		fmt.Println("隧道已按当前网络重建")
+	}
+	return 0
 }
 
 // cmdDiagnose 环境自检：UOS 上排查“连不上/没界面”时先跑这个。
