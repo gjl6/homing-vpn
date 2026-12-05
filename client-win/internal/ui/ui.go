@@ -11,6 +11,7 @@ import (
 	_ "embed"
 	"fmt"
 	"image/png"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -40,15 +41,9 @@ type Main struct {
 	ni   *walk.NotifyIcon
 	icon *walk.Icon
 
-	lblStatus    *walk.Label
-	lblProfile   *walk.Label
-	lblEndpoint  *walk.Label
-	lblHandshake *walk.Label
-	lblTraffic   *walk.Label
-	lblProbe     *walk.Label
-	lblDiscovery *walk.Label
-	lblProxy     *walk.Label
-	lblNetwork   *walk.Label
+	fonts *uiFonts
+	hero  *heroWidget
+	tiles *statBoard
 
 	tv    *walk.TableView
 	model *profileTableModel
@@ -98,105 +93,163 @@ func (m *Main) create() error {
 		return err
 	}
 	m.icon = icon
+	m.hero = &heroWidget{}
+	m.tiles = &statBoard{}
 
-	statusGroup := declarative.GroupBox{
-		Title:  "连接状态",
-		Layout: declarative.Grid{Columns: 2, Margins: declarative.Margins{Left: 10, Top: 10, Right: 10, Bottom: 10}},
+	fontBody := declarative.Font{Family: uiFontFamily, PointSize: 10}
+	fontSmall := declarative.Font{Family: uiFontFamily, PointSize: 9}
+	fontSection := declarative.Font{Family: uiFontFamily, PointSize: 12, Bold: true}
+	fontPrimary := declarative.Font{Family: uiFontFamily, PointSize: 10, Bold: true}
+	fontMono := declarative.Font{Family: monoFamily, PointSize: 9}
+
+	actionBar := declarative.Composite{
+		Layout: declarative.HBox{MarginsZero: true, Spacing: 8, Alignment: declarative.AlignHNearVCenter},
 		Children: []declarative.Widget{
-			declarative.Label{AssignTo: &m.lblStatus, Text: textDisconnected,
-				Font: declarative.Font{PointSize: 15, Bold: true}, Row: 0, Column: 0, ColumnSpan: 2},
-			declarative.Label{Text: "当前配置：", Row: 1, Column: 0},
-			declarative.Label{AssignTo: &m.lblProfile, Text: textDisabled, Row: 1, Column: 1},
-			declarative.Label{Text: "端点：", Row: 2, Column: 0},
-			declarative.Label{AssignTo: &m.lblEndpoint, Text: textDisabled, Row: 2, Column: 1},
-			declarative.Label{Text: "最近握手：", Row: 3, Column: 0},
-			declarative.Label{AssignTo: &m.lblHandshake, Text: textDisabled, Row: 3, Column: 1},
-			declarative.Label{Text: "流量（收 / 发）：", Row: 4, Column: 0},
-			declarative.Label{AssignTo: &m.lblTraffic, Text: textDisabled, Row: 4, Column: 1},
-			declarative.Label{Text: "探针：", Row: 5, Column: 0},
-			declarative.Label{AssignTo: &m.lblProbe, Text: textDisabled, Row: 5, Column: 1},
-			declarative.Label{Text: "公告板：", Row: 6, Column: 0},
-			declarative.Label{AssignTo: &m.lblDiscovery, Text: textDisabled, Row: 6, Column: 1},
-			declarative.Label{Text: "代理出口：", Row: 7, Column: 0},
-			declarative.Label{AssignTo: &m.lblProxy, Text: textDisabled, Row: 7, Column: 1},
-			declarative.Label{Text: "物理网络：", Row: 8, Column: 0},
-			declarative.Label{AssignTo: &m.lblNetwork, Text: textDisabled, Row: 8, Column: 1},
+			declarative.PushButton{
+				AssignTo:    &m.btnConnect,
+				Text:        "连接",
+				Font:        fontPrimary,
+				MinSize:     declarative.Size{Width: 120, Height: 38},
+				ToolTipText: "连接当前选中的配置（也可双击列表行）",
+				OnClicked:   func() { m.onConnectSelected() },
+			},
+			declarative.PushButton{
+				AssignTo:  &m.btnDisconnect,
+				Text:      "断开",
+				Font:      fontBody,
+				MinSize:   declarative.Size{Width: 100, Height: 38},
+				OnClicked: func() { m.onDisconnect() },
+			},
+			declarative.PushButton{
+				AssignTo:    &m.btnRebuild,
+				Text:        "强制重建",
+				Font:        fontBody,
+				MinSize:     declarative.Size{Width: 120, Height: 38},
+				ToolTipText: "拆掉当前隧道并立即重建（换网后卡住时使用）",
+				OnClicked:   func() { m.onForceRebuild() },
+			},
+			declarative.HSpacer{},
+			declarative.Label{Text: "状态每 2 秒自动刷新", Font: fontSmall, TextColor: colorFaint},
 		},
 	}
 
-	profilesGroup := declarative.GroupBox{
-		Title:  "配置（双击一行 = 连接）",
-		Layout: declarative.VBox{Margins: declarative.Margins{Left: 10, Top: 10, Right: 10, Bottom: 10}},
+	table := declarative.TableView{
+		AssignTo:                 &m.tv,
+		Font:                     fontBody,
+		MinSize:                  declarative.Size{Height: 150},
+		StretchFactor:            1,
+		AlternatingRowBG:         true,
+		LastColumnStretched:      true,
+		ColumnsOrderable:         false,
+		NotSortableByHeaderClick: true,
+		CustomHeaderHeight:       30,
+		CustomRowHeight:          30,
+		Background:               declarative.SolidColorBrush{Color: colorCard},
+		Columns: []declarative.TableViewColumn{
+			{Title: "名称", Width: 200},
+			{Title: "端点", Width: 214},
+			{Title: "说明", Width: 186},
+			{Title: "状态", Width: 110, StyleCell: m.styleStatusCell},
+		},
+		Model: m.model,
+		OnItemActivated: func() {
+			m.onConnectSelected()
+		},
+		OnCurrentIndexChanged: func() {
+			m.updateButtons()
+		},
+	}
+
+	buttonSize := declarative.Size{Width: 126, Height: 30}
+	ops := declarative.Composite{
+		Layout: declarative.Grid{Columns: 2, Spacing: 8},
 		Children: []declarative.Widget{
-			declarative.TableView{
-				AssignTo:                 &m.tv,
-				MinSize:                  declarative.Size{Height: 130},
-				AlternatingRowBG:         true,
-				LastColumnStretched:      true,
-				ColumnsOrderable:         false,
-				NotSortableByHeaderClick: true,
-				Columns: []declarative.TableViewColumn{
-					{Title: "名称", Width: 180},
-					{Title: "端点", Width: 240},
-					{Title: "说明", Width: 200},
-					{Title: "状态", Width: 100},
-				},
-				Model: m.model,
-				OnItemActivated: func() {
-					m.onConnectSelected()
-				},
-				OnCurrentIndexChanged: func() {
-					m.updateButtons()
+			secondaryButton("导入文件…", buttonSize, fontSmall, m.onImportFile),
+			secondaryButton("粘贴导入…", buttonSize, fontSmall, m.onImportPaste),
+			secondaryButton("编辑…", buttonSize, fontSmall, m.onEdit),
+			secondaryButton("重命名…", buttonSize, fontSmall, m.onRename),
+			secondaryButton("删除", buttonSize, fontSmall, m.onDelete),
+			secondaryButton("公告板", buttonSize, fontSmall, m.onQueryDiscovery),
+			secondaryButton("代理出口", buttonSize, fontSmall, m.onSelfProxy),
+			secondaryButton("导出日志…", buttonSize, fontSmall, m.onExportLog),
+			secondaryButton("设置…", buttonSize, fontSmall, m.onSettings),
+			secondaryButton("关于", buttonSize, fontSmall, m.onAbout),
+		},
+	}
+
+	middleRow := declarative.Composite{
+		Layout:        declarative.HBox{MarginsZero: true, Spacing: 14},
+		StretchFactor: 1,
+		Children: []declarative.Widget{
+			declarative.Composite{
+				Layout:        declarative.VBox{MarginsZero: true, Spacing: 8},
+				StretchFactor: 1,
+				Children: []declarative.Widget{
+					sectionHeader("配置", "双击一行即可连接", fontSection, fontSmall),
+					table,
 				},
 			},
 			declarative.Composite{
-				Layout: declarative.Flow{Spacing: 6},
+				Layout:  declarative.VBox{MarginsZero: true, Spacing: 8},
+				MinSize: declarative.Size{Width: 270},
+				MaxSize: declarative.Size{Width: 270},
 				Children: []declarative.Widget{
-					declarative.PushButton{AssignTo: &m.btnConnect, Text: "连接", OnClicked: func() { m.onConnectSelected() }},
-					declarative.PushButton{AssignTo: &m.btnDisconnect, Text: "断开", OnClicked: func() { m.onDisconnect() }},
-					declarative.PushButton{AssignTo: &m.btnRebuild, Text: "强制重建", OnClicked: func() { m.onForceRebuild() }},
-					declarative.PushButton{Text: "导入文件…", OnClicked: func() { m.onImportFile() }},
-					declarative.PushButton{Text: "粘贴导入…", OnClicked: func() { m.onImportPaste() }},
-					declarative.PushButton{Text: "公告板", OnClicked: func() { m.onQueryDiscovery() }},
-					declarative.PushButton{Text: "代理出口", OnClicked: func() { m.onSelfProxy() }},
-					declarative.PushButton{Text: "编辑…", OnClicked: func() { m.onEdit() }},
-					declarative.PushButton{Text: "重命名…", OnClicked: func() { m.onRename() }},
-					declarative.PushButton{Text: "删除", OnClicked: func() { m.onDelete() }},
-					declarative.PushButton{Text: "导出日志…", OnClicked: func() { m.onExportLog() }},
-					declarative.PushButton{Text: "设置…", OnClicked: func() { m.onSettings() }},
-					declarative.PushButton{Text: "关于", OnClicked: func() { m.onAbout() }},
+					sectionHeader("操作", "", fontSection, fontSmall),
+					ops,
+					declarative.VSpacer{},
 				},
 			},
 		},
 	}
 
-	logGroup := declarative.GroupBox{
-		Title:         "运行日志（最近事件）",
+	logSection := declarative.Composite{
+		Layout:        declarative.VBox{MarginsZero: true, Spacing: 8},
 		StretchFactor: 1,
-		Layout:        declarative.VBox{Margins: declarative.Margins{Left: 10, Top: 10, Right: 10, Bottom: 10}},
 		Children: []declarative.Widget{
+			sectionHeader("运行日志", "最近 250 行 · 自动滚动", fontSection, fontSmall),
 			declarative.TextEdit{
 				AssignTo:      &m.log,
 				ReadOnly:      true,
 				VScroll:       true,
-				Font:          declarative.Font{Family: "Consolas", PointSize: 9},
+				Font:          fontMono,
 				MinSize:       declarative.Size{Height: 140},
 				StretchFactor: 1,
+				Background:    declarative.SolidColorBrush{Color: colorCard},
 			},
 		},
 	}
 
 	var mw *walk.MainWindow
 	desc := declarative.MainWindow{
-		AssignTo: &mw,
-		Title:    app.MainWindowTitle,
-		Size:     declarative.Size{Width: 980, Height: 760},
-		MinSize:  declarative.Size{Width: 860, Height: 640},
-		Layout:   declarative.VBox{Margins: declarative.Margins{Left: 10, Top: 10, Right: 10, Bottom: 10}},
+		AssignTo:        &mw,
+		Title:           app.MainWindowTitle,
+		Size:            declarative.Size{Width: 1080, Height: 860},
+		MinSize:         declarative.Size{Width: 1000, Height: 760},
+		Font:            fontBody,
+		Background:      declarative.SolidColorBrush{Color: colorPageBG},
+		DoubleBuffering: true,
+		Layout: declarative.VBox{
+			Margins: declarative.Margins{Left: 18, Top: 16, Right: 18, Bottom: 14},
+			Spacing: 12,
+		},
 		Children: []declarative.Widget{
-			statusGroup,
-			profilesGroup,
-			logGroup,
+			declarative.CustomWidget{
+				AssignTo:            &m.hero.cw,
+				MinSize:             declarative.Size{Height: 112},
+				MaxSize:             declarative.Size{Height: 112},
+				InvalidatesOnResize: true,
+				Paint:               m.hero.paint,
+			},
+			actionBar,
+			declarative.CustomWidget{
+				AssignTo:            &m.tiles.cw,
+				MinSize:             declarative.Size{Height: 92},
+				MaxSize:             declarative.Size{Height: 92},
+				InvalidatesOnResize: true,
+				Paint:               m.tiles.paint,
+			},
+			middleRow,
+			logSection,
 		},
 	}
 	if err := desc.Create(); err != nil {
@@ -204,6 +257,9 @@ func (m *Main) create() error {
 	}
 	m.mw = mw
 	_ = mw.SetIcon(m.icon)
+	m.fonts = newUIFonts()
+	m.hero.fonts = m.fonts
+	m.tiles.fonts = m.fonts
 
 	// 窗口关闭 → 最小化到托盘。
 	mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
@@ -220,6 +276,24 @@ func (m *Main) create() error {
 	m.refresh()
 	return nil
 }
+
+// styleStatusCell 让「当前连接」高亮为绿色加粗。
+func (m *Main) styleStatusCell(style *walk.CellStyle) {
+	rows := m.model.Rows()
+	if style.Row() < 0 || style.Row() >= len(rows) {
+		return
+	}
+	switch rows[style.Row()].Status {
+	case "当前连接":
+		style.TextColor = colorOK
+		if m.fonts != nil && m.fonts.cellOK != nil {
+			style.Font = m.fonts.cellOK
+		}
+	case "连接中":
+		style.TextColor = colorWarn
+	}
+}
+
 
 func (m *Main) run() error {
 	m.mw.SetVisible(true)
@@ -352,15 +426,9 @@ func (m *Main) quit() {
 
 func (m *Main) refresh() {
 	st := m.ctrl.Snapshot()
-	m.setText(m.lblStatus, statusText(st))
-	m.setText(m.lblProfile, textOr(st.ProfileName, textDisabled))
-	m.setText(m.lblEndpoint, textOr(st.Endpoint, textDisabled))
-	m.setText(m.lblHandshake, handshakeText(st))
-	m.setText(m.lblTraffic, trafficText(st.RxBytes, st.TxBytes))
-	m.setText(m.lblProbe, probeText(st))
-	m.setText(m.lblDiscovery, discoveryText(st))
-	m.setText(m.lblProxy, m.proxyText())
-	m.setText(m.lblNetwork, networkText(st))
+	if os.Getenv("HOMING_UI_DEMO") != "" {
+		st = demoStatus()
+	}
 
 	// 配置列表
 	profiles := m.ctrl.Profiles()
@@ -390,6 +458,26 @@ func (m *Main) refresh() {
 			_ = m.tv.SetCurrentIndex(target)
 		}
 	}
+
+	// 顶部状态横幅与指标磁贴（自绘，UI 线程内更新）。
+	if m.hero != nil && m.hero.cw != nil {
+		name := st.ProfileName
+		endpoint := ""
+		if idx := m.tv.CurrentIndex(); idx >= 0 && idx < len(rows) {
+			if name == "" {
+				name = rows[idx].Name
+			}
+			endpoint = rows[idx].Endpoint
+		}
+		m.hero.set(st, name, endpoint)
+	}
+	if m.tiles != nil && m.tiles.cw != nil {
+		note := st.SelfProxyNote
+		if note == "" {
+			note = m.proxyText()
+		}
+		m.tiles.set(st, note)
+	}
 	m.updateButtons()
 
 	// 日志
@@ -410,13 +498,6 @@ func (m *Main) updateButtons() {
 	m.setEnabled(m.btnConnect, !connected && !connecting && hasSelection && !m.busy)
 	m.setEnabled(m.btnDisconnect, (connected || connecting) && !m.busy)
 	m.setEnabled(m.btnRebuild, connected && !connecting && !m.busy)
-}
-
-func (m *Main) setText(l *walk.Label, s string) {
-	if l == nil {
-		return
-	}
-	_ = l.SetText(s)
 }
 
 func (m *Main) setEnabled(b *walk.PushButton, enabled bool) {
@@ -547,42 +628,11 @@ func (m *Main) onSelfProxy() {
 
 // ------------------------------- 文本工具 -------------------------------
 
-func statusText(st daemon.Status) string {
-	switch {
-	case st.Connecting:
-		return "连接中…"
-	case st.Connected && st.HandshakeAgeSeconds >= 0:
-		return "已连接"
-	case st.Connected:
-		return "已连接（等待握手）"
-	default:
-		return "未连接"
-	}
-}
-
 func textOr(s, fallback string) string {
 	if strings.TrimSpace(s) == "" {
 		return fallback
 	}
 	return s
-}
-
-func handshakeText(st daemon.Status) string {
-	if !st.Connected {
-		return textDisabled
-	}
-	if st.LatestHandshakeUnix <= 0 {
-		return "尚未握手"
-	}
-	age := st.HandshakeAgeSeconds
-	if age < 0 {
-		age = 0
-	}
-	return fmt.Sprintf("%d 秒前（%s）", age, time.Unix(st.LatestHandshakeUnix, 0).Format("15:04:05"))
-}
-
-func trafficText(rx, tx int64) string {
-	return fmt.Sprintf("%s ↓ / %s ↑", formatBytes(rx), formatBytes(tx))
 }
 
 func formatBytes(n int64) string {
@@ -601,68 +651,6 @@ func formatBytes(n int64) string {
 		}
 	}
 	return fmt.Sprintf("%.1f PB", v/1024)
-}
-
-func probeText(st daemon.Status) string {
-	if !st.Connected {
-		return textDisabled
-	}
-	state := map[string]string{
-		"active": "活跃", "idle": "空闲", "suspect": "疑似故障", "off": "已关闭",
-	}[st.Probe.State]
-	if state == "" {
-		state = textOr(st.Probe.State, textDisabled)
-	}
-	out := fmt.Sprintf("%s（间隔 %ds，失败 %d 次）", state, st.Probe.IntervalSeconds, st.Probe.Failures)
-	if st.Probe.Note != "" {
-		out += " " + st.Probe.Note
-	}
-	return out
-}
-
-func discoveryText(st daemon.Status) string {
-	d := st.Discovery
-	if !d.Enabled {
-		return "未启用"
-	}
-	parts := []string{"记录 " + d.Record}
-	if d.V4 != "" {
-		parts = append(parts, "v4="+d.V4)
-	}
-	if d.V6 != "" {
-		parts = append(parts, "v6="+d.V6)
-	}
-	if d.LastErr != "" {
-		parts = append(parts, "上次失败: "+d.LastErr)
-	}
-	if d.Fetching {
-		parts = append(parts, "查询中…")
-	}
-	return strings.Join(parts, "；")
-}
-
-func networkText(st daemon.Status) string {
-	n := st.Network
-	var parts []string
-	if n.LastSummary != "" {
-		parts = append(parts, n.LastSummary)
-	}
-	if n.LastChangeUnix > 0 {
-		parts = append(parts, "上次换网 "+time.Unix(n.LastChangeUnix, 0).Format("15:04:05"))
-	}
-	if n.RebuildCount > 0 {
-		parts = append(parts, fmt.Sprintf("已重建 %d 次", n.RebuildCount))
-	}
-	if n.PendingRebuild {
-		parts = append(parts, "等待重建…")
-	}
-	if !n.HasDefault && !st.Connected {
-		parts = append(parts, "无默认路由（未联网？）")
-	}
-	if len(parts) == 0 {
-		return "未采集"
-	}
-	return strings.Join(parts, "；")
 }
 
 // profileStatusText 返回配置列表「状态」列文字。

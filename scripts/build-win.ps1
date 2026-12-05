@@ -5,15 +5,15 @@
 #   pwsh scripts/build-win.ps1 -SkipUpload     # 只构建 + 打包
 #
 # 产物：
-#   client-win/dist/homing-win-1.0.1-amd64.zip
-#   client-win/dist/homing-win-1.0.1-amd64.zip.sha256
+#   client-win/dist/homing-win-1.0.2-amd64.zip
+#   client-win/dist/homing-win-1.0.2-amd64.zip.sha256
 #
 # 依赖：Go 1.27（CGO_ENABLED=0）、PowerShell 5.1+；上传需要 ssh/scp 免密到 .22。
 # 注意：必须先有 exe 内嵌 manifest（Common Controls 6.0），否则 walk 创建 ToolTip 会
 # 报 "TTM_ADDTOOL failed" 直接启动失败；本脚本会自动用 rsrc 生成 rsrc_windows_amd64.syso。
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.1",
+    [string]$Version = "1.0.2",
     [switch]$SkipUpload,
     [string]$RemoteHost = "gjl@192.168.9.22",
     [string]$RemoteDir = "/home/gjl/homing-image/client",

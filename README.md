@@ -320,7 +320,7 @@ docker compose up -d --force-recreate
 
 ## 客户端
 
-当前发布版本：**Android 2.4.2** / **UOS/Linux 2.1.2** / **Windows 1.0.1**（均包含「换网自动重建 + 手动强制重建」）。
+当前发布版本：**Android 2.4.2** / **UOS/Linux 2.1.2** / **Windows 1.0.2**（均包含「换网自动重建 + 手动强制重建」；Windows 1.0.2 重做了主界面）。
 
 ### 客户端配置
 
@@ -375,7 +375,7 @@ $env:CGO_ENABLED = '0'
 go build ./...
 go test ./...
 cd ..
-pwsh scripts/build-win.ps1      # 构建 + 打包（+ 上传 .22），产物 client-win\dist\homing-win-1.0.1-amd64.zip
+pwsh scripts/build-win.ps1      # 构建 + 打包（+ 上传 .22），产物 client-win\dist\homing-win-1.0.2-amd64.zip
 ```
 
 用户说明见 [`client-win/assets/README.txt`](client-win/assets/README.txt)；技术说明见 [`client-win/README.md`](client-win/README.md)。
