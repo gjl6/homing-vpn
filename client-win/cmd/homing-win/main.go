@@ -1,0 +1,115 @@
+//go:build windows
+
+// homing-win 是归途 Homing 的 Windows 客户端。
+//
+// 正常运行（双击）会：
+//  1. 检查管理员权限，不是管理员则用 UAC 提权重启自己；
+//  2. 单实例互斥体，重复启动会把已有窗口拉到前台；
+//  3. 启动 daemon + 原生窗口 + 系统托盘。
+//
+// 诊断模式（不需要管理员权限，建议用同目录的 homing-win-console.exe 运行）：
+//
+//	homing-win.exe --selftest
+//	homing-win.exe --dry-run-connect <配置文件路径 | 本地配置 ID / 名称 / 序号>
+//	homing-win.exe --version
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"runtime"
+
+	"homing/client-win/internal/app"
+	"homing/client-win/internal/ui"
+)
+
+// 判断是否为交互式 GUI 模式。
+func main() {
+	var (
+		selftest = flag.Bool("selftest", false, "打印诊断信息（版本 / wintun.dll / 配置解析 / 网络签名），不需要管理员")
+		dryRun   = flag.String("dry-run-connect", "", "打印连接某配置将执行的 netsh 命令，不创建适配器、不需要管理员")
+		version  = flag.Bool("version", false, "打印版本号")
+		dataDir  = flag.String("data-dir", "", "覆盖数据目录（默认 %ProgramData%\\Homing，诊断用）")
+	)
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "归途 Homing Windows 客户端 %s\n\n用法：\n", app.Version)
+		fmt.Fprintf(os.Stderr, "  homing-win.exe                           启动图形界面（需要管理员权限，会自动请求 UAC）\n")
+		fmt.Fprintf(os.Stderr, "  homing-win.exe --selftest                诊断信息（不需要管理员）\n")
+		fmt.Fprintf(os.Stderr, "  homing-win.exe --dry-run-connect <配置>   打印将执行的 netsh 命令（配置文件路径，或本地配置 ID/名称/序号）\n")
+		fmt.Fprintf(os.Stderr, "  homing-win.exe --version                 打印版本号\n\n可选参数：\n")
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+
+	if *version {
+		fmt.Printf("%s %s (%s/%s)\n", app.AppName, app.Version, runtime.GOOS, runtime.GOARCH)
+		return
+	}
+	if *selftest {
+		os.Exit(runSelfTest(*dataDir))
+	}
+	if *dryRun != "" {
+		os.Exit(runDryRun(*dryRun, *dataDir))
+	}
+	if flag.NArg() > 0 {
+		app.MessageBox(app.AppName, "无法识别的参数："+flag.Arg(0)+"\n\n请查看 --help 或使用 --selftest / --dry-run-connect。", app.MsgBoxIconWarning)
+		os.Exit(2)
+	}
+	os.Exit(runGUI(*dataDir))
+}
+
+// runGUI 启动图形界面。
+func runGUI(dataDir string) int {
+	if dataDir != "" {
+		_ = os.Setenv("HOMING_DATA_DIR", dataDir)
+	}
+	// 1) 管理员权限：不是管理员就用 UAC 提权重启自身。
+	if !app.IsElevated() {
+		if err := app.RelaunchElevated(); err != nil {
+			app.MessageBox(app.AppName,
+				"归途 Homing 需要管理员权限才能创建虚拟网卡和管理路由。\n\n"+err.Error(),
+				app.MsgBoxIconError)
+			return 1
+		}
+		return 0
+	}
+	// 2) 单实例。
+	release, already, err := app.AcquireSingleInstance(app.MutexName)
+	if err != nil {
+		app.MessageBox(app.AppName, "初始化失败："+err.Error(), app.MsgBoxIconError)
+		return 1
+	}
+	if already {
+		if !app.ActivateExistingWindow(app.MainWindowTitle) {
+			app.MessageBox(app.AppName,
+				"归途 Homing 已经在运行（可能最小化在系统托盘）。\n\n请在屏幕右下角托盘区双击图标打开主窗口。",
+				app.MsgBoxIconInformation)
+		}
+		return 0
+	}
+	defer release()
+
+	// 3) 控制器 + 主循环。
+	ctrl, err := app.New()
+	if err != nil {
+		app.MessageBox(app.AppName, "初始化数据目录失败：\n"+err.Error(), app.MsgBoxIconError)
+		return 1
+	}
+	ctrl.Start()
+	defer ctrl.Shutdown()
+
+	// 4) 关机 / 注销时清理网络（装不上也不影响正常退出）。
+	if hook, herr := app.InstallSessionEndHook(func() { ctrl.Shutdown() }); herr == nil {
+		defer hook.Close()
+	} else {
+		ctrl.Logf("安装关机清理钩子失败（不影响正常退出）: %v", herr)
+	}
+
+	// 5) 窗口 + 托盘（阻塞到退出）。
+	if err := ui.Run(ctrl); err != nil {
+		app.MessageBox(app.AppName, "界面启动失败：\n"+err.Error(), app.MsgBoxIconError)
+		return 1
+	}
+	return 0
+}

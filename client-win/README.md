@@ -1,0 +1,92 @@
+# 归途 Homing —— Windows 客户端（client-win）
+
+Windows 桌面客户端：Go 1.27 + walk（原生 Win32 UI）+ wireguard-go 用户态隧道 + Wintun 虚拟网卡，
+纯 Go、`CGO_ENABLED=0`，单 exe 发布。版本 **1.0.0**。
+
+面向用户的说明见 [`assets/README.txt`](assets/README.txt)（会随发布 zip 一起分发）。
+
+## 功能
+
+- 原生窗口 + 系统托盘（关闭窗口最小化到托盘；托盘菜单：显示主窗口 / 连接 / 断开 / 强制重建 / 退出，双击图标恢复窗口）
+- 多配置：管理台下发的归途 JSON（`homing-profile/1`）与标准 WireGuard `.conf` 导入（文件对话框 / 粘贴），重命名、删除
+- 隧道：Wintun 适配器 `Homing` + wireguard-go；netsh 配置地址 / MTU / 接口 metric / 端点旁路路由 / 默认路由 / DNS
+- 健康检查与自愈：
+  - 隧道内 UDP 探针 `10.8.0.1:51824`，活跃 10s / 空闲 30s
+  - 探针失败 → 疑似 → 查 DNS TXT 公告板（绕过隧道）→ 端点热换 / softGrace 后软重建 → 候选轮换 / 完整恢复
+  - 换网检测：2s 轮询物理网络签名（`GetAdaptersAddresses` + `GetBestInterface`），变化后 2s 防抖整条重建；重建后 12s 无握手自动再重建（最多 2 次）；换网后 3 分钟内疑似宽限缩短为 12s
+- 公告板跟随：`profile.discovery`（record / dns / preferred / autoFollow），TXT 查询三重绕隧道（物理 DNS + `IP_UNICAST_IF`/绑定源地址 + 临时 /32 物理旁路路由）
+- 代理出口自助接口：`GET/POST http://10.8.0.1:51822/api/self/proxy`（经隧道，3s 超时）
+- 开机自启：schtasks ONLOGON + HighestAvailable（计划任务 `HomingWinClient`）
+- 日志：界面事件面板 + `%ProgramData%\Homing\logs\` 按天滚动 + 一键导出
+- 单实例（`Global\HomingWinClient-1.0.0` 互斥体）、UAC 提权重启、Windows 关机/注销清理钩子
+- 异常退出兜底：清理计划写入 `state.json`，下次启动先执行残留清理（删除旧旁路路由 / 还原 DNS）
+
+## 目录结构
+
+```
+client-win/
+  cmd/homing-win/          入口：GUI、--selftest、--dry-run-connect、--version
+  internal/app/            应用层：本地存储、daemon 装配、单实例、UAC、自启、关机清理
+  internal/daemon/         单 goroutine 状态机：探针/疑似恢复/换网重建/强制重建
+  internal/tunnel/         wireguard-go + Wintun + netsh 执行 + 状态/清理落盘
+  internal/netcfg/         netsh 命令生成（纯函数，可注入 fake runner 断言）
+  internal/netmon/         物理网络采集/签名/路由选择（iphlpapi）
+  internal/discovery/      DNS TXT 公告板查询（绕隧道）
+  internal/selfproxy/      隧道内代理自助接口客户端
+  internal/store/          %ProgramData%\Homing 持久化（profiles/settings/logs）
+  internal/ui/             walk 主窗口 + 托盘 + 对话框
+  third_party/wintun/      wintun.dll 0.14.1（amd64）+ LICENSE
+  assets/                  图标（ico/png）与用户 README.txt
+  examples/                示例配置（占位密钥，仅用于 dry-run 演示）
+  tools/genicon/           图标生成器（go run ./tools/genicon/main.go）
+```
+
+## 数据目录（%ProgramData%\Homing）
+
+| 文件 | 说明 |
+| --- | --- |
+| `profiles.json` | 已导入配置（原文 + activeId）|
+| `settings.json` | 设置（开机自启、上次配置）|
+| `state.json` | 隧道清理计划（连接成功时写，正常断开删除；异常退出后下次启动清理）|
+| `logs/homing-YYYYMMDD.log` | 按天滚动日志 |
+
+## 构建与验证
+
+```powershell
+cd client-win
+$env:CGO_ENABLED = '0'
+go build ./...
+go vet ./...
+go test ./...          # 单元测试：profile/netcfg/netmon/tunnel/daemon/discovery/selfproxy/store
+```
+
+打包 + 上传（仓库根目录执行）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build-win.ps1            # 构建 + zip + 上传 .22 + HTTP 校验
+powershell -ExecutionPolicy Bypass -File scripts/build-win.ps1 -SkipUpload # 只构建
+```
+
+产物：`client-win/dist/homing-win-1.0.0-amd64.zip`（`homing-win.exe` + `homing-win-console.exe` + `wintun.dll` + `wintun-LICENSE.txt` + `homing.ico` + `README.txt`）与 `.sha256`。
+
+## 命令行诊断（不需要管理员）
+
+```
+homing-win-console.exe --version
+homing-win-console.exe --selftest
+homing-win-console.exe --dry-run-connect <配置文件路径 | 本地配置序号/名称/ID>
+```
+
+`--dry-run-connect` 会打印解析后的端点、端点物理旁路、以及将执行的完整 netsh 命令（连接 + 清理），
+但**不会**创建适配器、不会执行任何命令。
+
+## 已知限制
+
+- 真实隧道端到端连接需要管理员权限，未在开发机做 E2E（开发机无法自动通过 UAC）；已用单元测试 +
+  `--selftest` + `--dry-run-connect` 覆盖，真实连接由用户在管理员环境验证。
+- Windows 没有内核 WireGuard 实现，恒为用户态后端；`wintun.dll` 必须与 exe 同目录
+  （wireguard-go 只从 exe 目录 / System32 加载）。
+- 若系统同时运行其它 VPN/代理（Clash 等）可能存在路由 / DNS 冲突；建议先退出其它 VPN。
+- 首次启动杀毒软件可能拦截 `wintun.dll`，需加入信任。
+- exe 未嵌入图标资源（`homing.ico` 随包分发，托盘/窗口图标在运行时从内嵌 PNG 加载）；
+  如需 exe 图标可用 rsrc 等工具生成 `.syso` 后重新构建。

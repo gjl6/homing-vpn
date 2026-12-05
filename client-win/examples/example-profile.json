@@ -1,0 +1,45 @@
+{
+  "format": "homing-profile/1",
+  "name": "示例配置（请替换为管理台下载的真实配置）",
+  "privateKey": "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=",
+  "addresses": [
+    "10.8.0.5/32",
+    "fdcc:ad94:bacf:61a4::cafe:5/128"
+  ],
+  "mtu": 1420,
+  "dns": [
+    "192.168.1.1"
+  ],
+  "peers": [
+    {
+      "publicKey": "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=",
+      "presharedKey": "FpCyhws9cxwWoV4xELtfJvjJN+zQVRPISllRWgeopVE=",
+      "allowedIps": [
+        "0.0.0.0/0",
+        "::/0"
+      ],
+      "endpoint": "203.0.113.10:9612",
+      "persistentKeepalive": 25
+    }
+  ],
+  "discovery": {
+    "enabled": true,
+    "record": "vpn.example.com",
+    "autoFollow": true,
+    "preferred": "auto",
+    "interval": 30
+  },
+  "probe": {
+    "enabled": true,
+    "interval": 10,
+    "idleInterval": 30,
+    "idleAfter": 5,
+    "failures": 1,
+    "timeoutMs": 1500,
+    "recoveryInterval": 5,
+    "softGrace": 30,
+    "host": "10.8.0.1",
+    "port": 51824
+  },
+  "selfApi": "http://10.8.0.1:51822"
+}

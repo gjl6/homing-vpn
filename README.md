@@ -2,7 +2,7 @@
 
 自托管的双栈回连网关：人在外面，打开客户端就像回到家里的网络——访问 NAS、SSH、远程桌面、路由器、摄像头。
 
-服务端全部用 Docker 部署，不依赖任何第三方 VPN 面板；自带管理台、打洞 / 中继、Android 与 UOS/Linux 桌面客户端。
+服务端全部用 Docker 部署，不依赖任何第三方 VPN 面板；自带管理台、打洞 / 中继、Android、UOS/Linux 桌面与 Windows 客户端。
 
 > 仅用于你本人拥有或获得授权的网络；请遵守当地法律与所在组织的安全策略。
 
@@ -20,7 +20,7 @@
 ```mermaid
 flowchart LR
     subgraph outside["外网 / 移动网络"]
-        C["Android / UOS 客户端"]
+        C["Android / UOS / Windows 客户端"]
     end
     subgraph home["家里 / 办公室"]
         S["打洞 / 中继<br/>homing-stun"]
@@ -43,7 +43,7 @@ flowchart LR
 | **homing-core** | 隧道核心：内核隧道接口 + IPv4 MASQUERADE / IPv6 NAT66 + 客户端管理 API |
 | **homing-stun** | 打洞 / 中继：没有公网 IP 时发现公网 UDP 端点，支持 UPnP、端点变化通知、DNS 公告板 |
 | **homing-admin** | 管理台：栈状态、客户端管理、探测参数、连接方式 / 优先级、DNS 公告板、出口配置，自带登录与 TOTP |
-| **客户端** | Android 与 UOS/Linux 桌面，支持扫码 / 配置导入、端点自动跟随 |
+| **客户端** | Android、UOS/Linux 桌面与 Windows，支持扫码 / 配置导入、端点自动跟随、换网自动重建与手动强制重建 |
 | **出口（可选）** | 按客户端把 IPv4 流量策略路由到本机 TUN，或经本机透明代理转给远端代理端口 |
 
 ### 端口
@@ -91,6 +91,7 @@ server/
   docker/           容器入口、策略路由脚本
 client-android/     Android 客户端（Kotlin）
 client-uos/         UOS / Linux 桌面客户端（Python Gtk3 + Go helper）
+client-win/         Windows 客户端（Go + walk 原生窗口 + wintun 用户态隧道）
 scripts/            镜像构建 / 发布脚本
 docker-compose.yml  服务端编排（多容器）
 docker-compose.single.yml  单容器模式（源码构建）
@@ -319,6 +320,8 @@ docker compose up -d --force-recreate
 
 ## 客户端
 
+当前发布版本：**Android 2.4.2** / **UOS/Linux 2.1.2** / **Windows 1.0.0**（均包含「换网自动重建 + 手动强制重建」）。
+
 ### 客户端配置
 
 管理台新建客户端后会生成一份「归途 JSON」配置，包含端点、设备密钥、DNS、分流模式和公告板参数。客户端通过扫码、相册识别、文件导入或粘贴 JSON 导入，支持保存多份配置并切换。
@@ -353,11 +356,29 @@ cd client-uos
 mkdir -p dist
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/homing-helper-amd64 ./cmd/homing-helper
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/homing-helper-arm64 ./cmd/homing-helper
-VERSION=2.1.0 bash packaging/build-deb.sh
-sudo dpkg -i dist/homing-client_2.1.0_amd64.deb
+VERSION=2.1.2 bash packaging/build-deb.sh
+sudo dpkg -i dist/homing-client_2.1.2_amd64.deb
 ```
 
 安装后从应用菜单打开「归途」，或执行 `homing-gui`；命令行入口是 `homing`。
+
+### Windows
+
+- Go 1.27 + `github.com/lxn/walk`（原生 Win32 窗口 + 系统托盘）+ `wireguard-go` 用户态隧道 + Wintun 虚拟网卡；
+- 纯 Go、`CGO_ENABLED=0`，单 exe 发布，`wintun.dll` 随包分发；
+- 需要管理员权限（创建虚拟网卡 / 路由 / DNS，启动时 UAC 提权）；
+- 支持多配置、公告板跟随、探针自愈、换网自动重建与手动强制重建、代理出口自助、开机自启。
+
+```powershell
+cd client-win
+$env:CGO_ENABLED = '0'
+go build ./...
+go test ./...
+cd ..
+pwsh scripts/build-win.ps1      # 构建 + 打包（+ 上传 .22），产物 client-win\dist\homing-win-1.0.0-amd64.zip
+```
+
+用户说明见 [`client-win/assets/README.txt`](client-win/assets/README.txt)；技术说明见 [`client-win/README.md`](client-win/README.md)。
 
 ## 可选：代理出口
 
@@ -450,7 +471,8 @@ tar czf homing-backup-$(date +%F).tgz data .env docker-compose.yml
 - 服务端：Go 1.22+，每个组件独立 `go.mod`；
 - 管理台前端是内嵌在 `gateway-admin/ui.html` 的单文件页面；
 - Android：Kotlin + Gradle，`compileSdk 34` / `minSdk 24`；
-- UOS：Python 3 + Gtk3，helper 用 Go 静态编译。
+- UOS：Python 3 + Gtk3，helper 用 Go 静态编译；
+- Windows：Go 1.27 + walk（原生 Win32 窗口 + 托盘）+ wireguard-go + Wintun，纯 Go 交叉编译（`CGO_ENABLED=0`）。
 
 ```bash
 # 服务端各组件
@@ -458,8 +480,9 @@ cd server/homing-core   && go build ./... && go test ./...
 cd server/gateway-admin && go build ./... && go test ./...
 cd server/stun-gateway  && go build ./...
 
-# 客户端 helper
+# 客户端 helper / Windows 客户端
 cd client-uos && go build ./... && go test ./...
+cd client-win && go build ./... && go test ./...
 ```
 
 ## 许可证
