@@ -1,7 +1,5 @@
 #!/bin/sh
-# admin：管理台。等 core 就绪后启动，不需要任何 capability。
+# admin：管理台。不等待 core，直接启动（管理台已有懒连接逻辑）；
+# core 不可用时管理台仍能起来并展示降级状态。不需要任何 capability。
 set -eu
-until wget -q -O /dev/null "http://127.0.0.1:${CORE_API_PORT:-51821}/healthz" 2>/dev/null; do
-  sleep 1
-done
 exec /usr/local/bin/gateway-admin

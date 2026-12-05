@@ -1,0 +1,150 @@
+# 自愈与健康检查（1.3.0）
+
+本文说明 Homing 网关在 1.3.0 引入的功能级自愈机制、各组件的健康契约、故障注入验收方式与已知限制。
+
+## 1. 为什么需要
+
+1.2.x 的监督只到「进程是否退出」：runit/docker 会把崩溃的进程拉起来，但**进程活着、功能已经坏了**的场景（DNS 变成 fake-ip 导致打洞永远失败、内核接口被删、iptables 规则被清、mihomo 挂死、plumber 规则被外部清空、core API 假死、公告板发布失败）没有任何自动恢复，状态页也仍然显示"正常"。
+
+1.3.0 把自愈拆成三层：
+
+```
+L3 监督层  homing-healthd   连续功能性失败才重启；退避 + 熔断 + 事件
+L2 功能健康 core/stun/admin /readyz；plumb/proxy 心跳文件
+L1 组件对账 core reconcile；stun 发布协调器；plumber 声明式规则；proxy 功能探测
+L0 单次操作 所有 HTTP/命令/文件写带超时、重试、原子写
+```
+
+原则：**能在进程内修复的绝不重启**（重启会断隧道/会话）；只有持续失败才交给 healthd 重启，并带退避避免重启风暴。
+
+## 2. 健康契约
+
+### 2.1 HTTP `/readyz`
+
+| 组件 | 地址 | 说明 |
+| --- | --- | --- |
+| core | `127.0.0.1:51821/readyz` | 接口 UP、WG 私钥/端口/peer 与期望一致、地址、NAT 规则、ip_forward、探针回显 |
+| stun | `127.0.0.1:51831/readyz` | 打洞 socket、STUN 最近成功、端点新鲜度、公告板发布状态、状态 HTTP |
+| admin | `:51822/readyz` | core/stun 可达、/data 可写、自愈对账循环是否在跑 |
+| healthd | `127.0.0.1:51825/healthz`、`/status` | 自愈守护自身存活；`/status` 给管理台展示 |
+
+统一语义：`status=ok` / `degraded`（可告警，不重启）返回 200；`status=failed` 返回 503。`/healthz` 保持为纯 liveness。
+
+示例：
+
+```json
+{"status":"ok","component":"core","version":"1.3.0","checks":{
+  "iface":{"ok":true,"detail":""},"wg":{"ok":true},"addrs":{"ok":true},
+  "nat":{"ok":true},"forwarding":{"ok":true,"detail":"IPv6 转发实际值 \"0\"（期望 1）"},
+  "probe":{"ok":true}},"lastReconcile":"2026-12-06T00:39:29+08:00","reconcileErrors":0}
+```
+
+### 2.2 心跳文件（无 HTTP 的组件）
+
+- `/data/health/plumb.json`：plumber 每 5s 写，`ok` 只有在出口规则全部收敛（或出口未启用）时为 true；45s 未更新视为失效。
+- `/data/health/proxy.json`：proxy-runner 每 2s 写，remote 模式下要求「进程 + TUN + external-controller API」都正常；30s 未更新视为失效。
+- `/data/health/stun-runner.json`、`plumb-runner.json`：runner 自身心跳（辅助排障）。
+- `/data/health/events.json`：healthd 动作事件（保留最近 200 条，重启 healthd 后从文件恢复）。
+- `/data/health/selfheal.json`：healthd 每 10s 快照。
+- `/data/health/admin-events.json`：管理台自愈对账动作（保留最近 100 条）。
+
+## 3. healthd 行为
+
+- 探测周期 5s；连续 3 次失败才动作（HTTP 超时/503、心跳过期）。
+- 动作：单容器 `sv -w 10 force-stop <svc>` + `sv start <svc>`（对 SIGSTOP 假死也有效）；分容器 `docker restart <container>`。
+- 退避：15s → 45s → 2min → 5min；连续第 4 次动作后标 failed，降为 5min 探测、30min 最多动作一次；连续健康 10min 清零。
+- 启动宽限 60s；`SELFHEAL_DRY_RUN=1` 只记录不动作；`SELFHEAL_ENABLED=0` 只探测告警。
+- 可选出口门控：`/data/egress.json` 未启用或 `mode=tun` 时，不要求 proxy 心跳；避免分容器按需停掉出口容器时被误重启。
+
+## 4. 各组件自愈点
+
+### core
+
+- 每 10s reconcile：内核 WG 设备与期望状态对比（私钥/端口/peer/PSK/allowedIPs/keepalive），**最小修补**（`UpdateOnly`，不做无谓 ReplacePeers）；接口被删除/重建时全量恢复。
+- 地址收敛：补齐期望地址、删除漂移的 global 地址（保留 link-local）。
+- NAT 收敛：`iptables -C` 检查，缺失时清理自己带注释的旧规则后重建；出口网卡变化自动跟随；IPv6 NAT66 在宿主内核不支持时退化为 IPv4-only 并只记提示。
+- 探针回显：跟随隧道 IPv4 地址变化重绑，绑定失败/读错误退避重建，不再紧循环。
+- peer 统计改为后台缓存，HTTP handler 不再因 wgctrl 查询卡死。
+- 写 `/data/core-port` 供 stun-runner 跟随端口。
+
+### stun
+
+- STUN 服务器解析绕过容器 `/etc/resolv.conf`，直连公共 DNS（默认 223.5.5.5 / 119.29.29.29 / 8.8.8.8），过滤 fake-ip（198.18.0.0/15）等非法结果；每 10min 或连续 4 轮零响应时重新解析；缓存 last-known-good。
+- 端点稳定化：多服务器投票、连续 2 轮一致才采纳、变更最小间隔 5s。
+- 发布协调器：endpoint.json → notify → on-change-cmd → DNS 全部带超时；失败指数退避重试（2s→5min），成功后继续每 10min 对账重发；`POST /reconcile` 立即触发。
+- UPnP 幂等：查询映射（不支持查询的路由器回退为直接 Add）、端口变化删除旧映射、SIGTERM 删除映射。
+- 中继防护：会话总数/单 IP 上限、buffer 池、UDP 缓冲区。
+- `/readyz` 综合判断：曾成功但 10min 未成功 → failed；启动 5min 仍无端点（需要端点时）→ failed。
+
+### admin
+
+- 15s 自愈对账循环：core 端口缓存、stun target 与 core 端口对齐、公告板状态检查并触发 stun 对账、endpoint 文件与 stun 状态一致性、出口/代理心跳新鲜度、remote 模式上游代理延迟探测。
+- 状态真实性：不再用"配置开启"推导"进程在跑"；所有运行态带心跳新鲜度；打洞端点只在 `lastStunOk` 120s 内加入客户端候选。
+- 配置原子写 + 快照回滚；STUN 配置合并写（保留 `target` 等未知字段）；端口变更后回读 core 并校验。
+- 客户端配置按当前隧道网段注入 `probe.host/port` 与 `selfApi`，改网段后探针/自助接口自动跟随。
+- `SIGSTOP` 假死由 healthd 重启；core 不可用时管理台仍可启动（显示降级）。
+
+### plumber（出口策略路由）
+
+- 5s 声明式 reconcile：期望/实际对比，补缺删余；TUN_SRC 每轮重算；SNAT 源地址变化自动更新。
+- **fail-closed**：出口启用但 TUN 不可用/规则 3 轮未收敛时，给代理客户端加 blackhole（table=出口表+1），绝不回落到直连泄漏；恢复后自动移除。
+- 规则被外部清空后自动补回（含 FORWARD/SNAT/ip rule/DNS REDIRECT）。
+- `rp_filter` 等宿主 `/proc/sys` 写入失败只作为提示，不影响 IPv4 出口就绪判定。
+- 可中断 sleep、退出最多 5s 清理。
+
+### proxy-runner / mihomo
+
+- 功能探测：进程存活 + TUN 存在/UP/有 IPv4 + mihomo external-controller `/version`（Bearer secret）。
+- 连续 3 次失败或进程退出 → 退避重启（5/15/60/180/600s）；stderr 落盘 `/data/proxy/mihomo.log`，状态里带最后一条错误。
+- remote 模式管理台每 60s 经 mihomo API 探测上游延迟并展示。
+- 配置变更用内容哈希检测（不受秒级 mtime 影响）。
+
+## 5. 配置项
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `SELFHEAL_ENABLED` | `1` | `0` 关闭重启动作（只探测告警） |
+| `SELFHEAL_DRY_RUN` | `0` | `1` 只记录事件、不真正重启 |
+| `SELFHEAL_STARTUP_GRACE` | `60s` | 启动宽限期 |
+| `SELFHEAL_PROBE_INTERVAL` | `5s` | 探测周期 |
+
+宿主机 sysctl 仍建议预置（`net.ipv4.ip_forward=1`；IPv6 需要 `net.ipv6.conf.all.forwarding=1` 才能转发 IPv6 隧道）。容器内 `/proc/sys` 通常只读，core/plumber 会把写入失败降级为提示并在日志/状态中给出宿主机命令。
+
+## 6. 故障注入验收
+
+仓库提供 `scripts/fault-inject.sh`，在网关宿主机上以 root 运行（会短暂中断隧道，仅供测试环境）：
+
+```bash
+sudo bash scripts/fault-inject.sh
+```
+
+覆盖场景：
+
+| 场景 | 期望 |
+| --- | --- |
+| kill -9 stun / admin / healthd | 进程被拉起，readyz/页面恢复，healthd 状态回到 ok |
+| 删除 homing0 | 接口、地址、WG peer、NAT 全部恢复，core readyz ok |
+| 清空 core iptables 规则 | NAT/FORWARD 规则自动补回 |
+| SIGSTOP core / admin | healthd 在阈值后 force-stop 并重启，事件可查 |
+| 清空代理客户端 ip rule / FORWARD / SNAT | plumber 在下一轮补回 |
+| 出口 TUN 丢失 | 代理客户端 fail-closed（blackhole），恢复后自动解除 |
+| kill -9 mihomo（remote 模式） | proxy-runner 退避重启，心跳恢复 ok |
+| 改隧道端口 | core 监听、stun target、公告板端点全部跟随；可回退 |
+| 改坏 stun target 配置 | admin 自愈循环在 60s 内纠正 |
+| 客户端配置 | `probe.host/port`、`selfApi` 与当前网段一致 |
+
+1.3.0 在测试网关（Debian 12，单容器，host 网络，150% 缩放桌面客户端此前已联调）上的实测结果见发布说明。
+
+## 7. 已知限制
+
+- 单容器内 core/stun/admin 仍由 runit 做进程级拉起；healthd 负责"活着但失效"的场景，两者互补。
+- 分容器模式下 healthd 需要 `docker.sock` 与 `docker` CLI（镜像已内置）；未启用出口时不会要求 plumb/proxy 心跳。
+- IPv6 隧道依赖宿主机开启 IPv6 forwarding；容器通常无权修改，`/readyz` 只记录提示（不影响 IPv4 就绪）。
+- 容器内无法改宿主 `rp_filter` 时，plumber 会给出宿主机 sysctl 命令提示，不视为出口失败。
+- remote 代理的上游可用性探测依赖 mihomo `external-controller`（1.3.0 由管理台自动生成配置）；上游不可达时状态为 degraded，是否回退直连由出口配置策略决定（默认 fail-closed）。
+
+## 8. 测试记录
+
+- 2026-12-06 在 Debian 12 测试网关（单容器、host 网络、真实公网 + NAT/UPnP）执行 `scripts/fault-inject.sh`：**34 项全部 PASS（0 FAIL 0 SKIP）**，覆盖进程崩溃、接口删除、iptables 清空、core/admin SIGSTOP、plumber 规则漂移、出口 fail-closed、mihomo 被杀、healthd 自身崩溃、stun target 漂移、隧道端口变更、客户端配置注入与最终状态一致性；测试后隧道端口、出口配置与客户端代理开关均恢复原状。
+- 镜像内各组件单测：core / stun / admin / healthd 共 60+ 用例全部通过；`go vet`、交叉构建（linux/amd64、arm64）、`docker compose config`（单容器/分容器）均通过。
+- 已知环境差异：该测试宿主容器内 `/proc/sys` 只读，plumber 的 `rp_filter` 写入会以「提示」形式出现（不影响功能判定），需要在宿主机执行对应的 `sysctl -w` 才能消除。

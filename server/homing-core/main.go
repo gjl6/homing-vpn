@@ -5,7 +5,10 @@
 //  2. 配 NAT/转发（iptables v4 + ip6tables NAT66 + sysctl）；
 //  3. 提供客户端管理 API（供 homing-admin 管理台使用）：
 //     /api/client*、/api/admin/interface、/api/admin/userconfig（兼容原管理台调用形状）；
-//  4. 数据持久化：/data/core.json（0600，含服务端私钥与各客户端私钥）。
+//  4. 数据持久化：/data/core.json（0600，含服务端私钥与各客户端私钥）；
+//  5. 1.3.0 自愈：周期 reconcile 漂移修复（wireguard.go/reconcile.go）、地址与 NAT 收敛、
+//     探针回显管理（probe.go）、peer 统计缓存（stats.go）、/readyz 就绪检查（readyz.go）、
+//     /data/core-port 端口公告（启动、端口变更、文件不一致时原子写）。
 //
 // 用法：
 //
@@ -21,7 +24,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"sort"
 	"strconv"
@@ -30,9 +32,11 @@ import (
 	"syscall"
 	"time"
 
-	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
+
+// Version 是组件版本，随 /readyz、/api/status 暴露，与镜像 1.3.0 保持一致。
+const Version = "1.3.0"
 
 // ---------------- 数据模型 ----------------
 
@@ -104,12 +108,15 @@ var (
 
 	dataMu sync.Mutex
 	data   *coreData
-	// configDirty=true 时才重配 peer（周期校准不碰 peer，避免 ReplacePeers 重置会话导致周期性丢包）
+	// configDirty=true 时表示刚有 API 变更，handler 会同步触发一次 reconcile 快速校准；
+	// 周期轮询不再依赖它——每轮都会读内核对比，发现漂移立即修复。
 	configDirtyMu sync.Mutex
 	configDirty   = true
 
-	statMu sync.Mutex
-	stats  = map[string]peerStat{}
+	statMu         sync.Mutex
+	stats          = map[string]peerStat{}
+	statsUpdatedAt time.Time
+	statsErr       string
 )
 
 const (
@@ -118,6 +125,66 @@ const (
 	// fallbackDNS 是自动探测默认网关失败时下发给客户端的兜底 DNS。
 	fallbackDNS = "223.5.5.5"
 )
+
+// coreSnapshot 是 data 的一致性只读快照。
+// reconcile/探针/后台统计等协程从这里读配置，避免与 API handler 并发改写 data 产生数据竞争。
+type coreSnapshot struct {
+	PrivateKey string
+	PublicKey  string
+	ListenPort int
+	IPv4CIDR   string
+	IPv6CIDR   string
+	AddressV4  string
+	AddressV6  string
+	MTU        int
+	DNS        []string
+	Clients    []Client
+}
+
+// snapshotData 在锁内复制出一份配置快照（切片深拷贝一层，元素内字符串不可变）。
+func snapshotData() coreSnapshot {
+	dataMu.Lock()
+	defer dataMu.Unlock()
+	var snap coreSnapshot
+	if data == nil {
+		return snap
+	}
+	snap = coreSnapshot{
+		PrivateKey: data.PrivateKey,
+		PublicKey:  data.PublicKey,
+		ListenPort: data.ListenPort,
+		IPv4CIDR:   data.IPv4CIDR,
+		IPv6CIDR:   data.IPv6CIDR,
+		AddressV4:  data.AddressV4,
+		AddressV6:  data.AddressV6,
+		MTU:        data.MTU,
+	}
+	if len(data.DNS) > 0 {
+		snap.DNS = append([]string(nil), data.DNS...)
+	}
+	if len(data.Clients) > 0 {
+		snap.Clients = append([]Client(nil), data.Clients...)
+	}
+	return snap
+}
+
+func currentAddressV4() string {
+	dataMu.Lock()
+	defer dataMu.Unlock()
+	if data == nil {
+		return ""
+	}
+	return data.AddressV4
+}
+
+func currentListenPort() int {
+	dataMu.Lock()
+	defer dataMu.Unlock()
+	if data == nil {
+		return 0
+	}
+	return data.ListenPort
+}
 
 // ---------------- 持久化 ----------------
 
@@ -198,16 +265,12 @@ func saveData() error {
 	dataMu.Lock()
 	defer dataMu.Unlock()
 	b, _ := json.MarshalIndent(data, "", "  ")
-	_ = os.MkdirAll(dirOf(dataFile()), 0o755)
-	tmp := dataFile() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dataFile())
+	return writeFileAtomic(dataFile(), b, 0o600)
 }
 
+// dirOf 返回路径的目录部分；同时兼容 POSIX "/" 与 Windows "\"（便于在 Windows 上跑单测）。
 func dirOf(p string) string {
-	if i := strings.LastIndex(p, "/"); i > 0 {
+	if i := strings.LastIndexAny(p, `/\`); i > 0 {
 		return p[:i]
 	}
 	return "."
@@ -308,217 +371,7 @@ func routeIPv4(s string) (string, bool) {
 	return fmt.Sprintf("%d.%d.%d.%d", byte(v), byte(v>>8), byte(v>>16), byte(v>>24)), true
 }
 
-// ---------------- 系统配置（ip / iptables / sysctl） ----------------
-
-func run(name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
-	out, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out)), err
-}
-
-func detectOutIface() string {
-	if *outIface != "" {
-		return *outIface
-	}
-	out, err := run("sh", "-c", "ip route show default 2>/dev/null | awk '{print $5; exit}'")
-	if err == nil && out != "" {
-		return out
-	}
-	return "eth0"
-}
-
-func ensureLink() error {
-	if _, err := run("ip", "link", "show", "dev", *iface); err == nil {
-		return nil
-	}
-	if _, err := run("ip", "link", "add", "dev", *iface, "type", "wireguard"); err != nil {
-		return fmt.Errorf("创建 %s 失败（内核无 wireguard 模块？）: %w", *iface, err)
-	}
-	log.Printf("已创建接口 %s", *iface)
-	return nil
-}
-
-func configureDevice() error {
-	priv, err := wgtypes.ParseKey(data.PrivateKey)
-	if err != nil {
-		return fmt.Errorf("服务端私钥无效: %w", err)
-	}
-	port := data.ListenPort
-	cfg := wgtypes.Config{PrivateKey: &priv, ListenPort: &port, ReplacePeers: true}
-	for _, c := range data.Clients {
-		if !c.Enabled {
-			continue
-		}
-		pub, err := wgtypes.ParseKey(c.PublicKey)
-		if err != nil {
-			continue
-		}
-		pc := wgtypes.PeerConfig{PublicKey: pub, ReplaceAllowedIPs: true}
-		if c.PresharedKey != "" {
-			if psk, err := wgtypes.ParseKey(c.PresharedKey); err == nil {
-				pc.PresharedKey = &psk
-			}
-		}
-		if c.PersistentKeepalive > 0 {
-			ka := time.Duration(c.PersistentKeepalive) * time.Second
-			pc.PersistentKeepaliveInterval = &ka
-		}
-		if _, n, err := net.ParseCIDR(c.IPv4 + "/32"); err == nil {
-			pc.AllowedIPs = append(pc.AllowedIPs, *n)
-		}
-		if _, n, err := net.ParseCIDR(c.IPv6 + "/128"); err == nil {
-			pc.AllowedIPs = append(pc.AllowedIPs, *n)
-		}
-		cfg.Peers = append(cfg.Peers, pc)
-	}
-	c, err := wgctrl.New()
-	if err != nil {
-		return fmt.Errorf("连接内核 WireGuard 失败: %w", err)
-	}
-	defer c.Close()
-	return c.ConfigureDevice(*iface, cfg)
-}
-
-func ensureAddrs() {
-	run("ip", "addr", "add", data.AddressV4, "dev", *iface) // 已存在会报错，忽略
-	run("ip", "addr", "add", data.AddressV6, "dev", *iface)
-	run("ip", "link", "set", "dev", *iface, "mtu", strconv.Itoa(data.MTU), "up")
-}
-
-func ensureIPT(bin, table, chain string, spec []string) {
-	base := []string{"-w"}
-	if table != "" {
-		base = append(base, "-t", table)
-	}
-	check := append(append([]string{}, base...), "-C", chain)
-	check = append(check, spec...)
-	if _, err := run(bin, check...); err == nil {
-		return
-	}
-	add := append(append([]string{}, base...), "-A", chain)
-	add = append(add, spec...)
-	if out, err := run(bin, add...); err != nil {
-		log.Printf("%s -A %s 失败: %v %s", bin, chain, err, out)
-	}
-}
-
-// cleanupOwnedRules 删除上一次运行遗留的、带 homing-core 注释的规则。
-// 宿主机网络模式下 iptables 规则会留在宿主命名空间，启动时先清一遍，
-// 避免端口/网段变化后旧规则一直挂着。
-func cleanupOwnedRules() {
-	refs := []struct{ bin, table, chain string }{
-		{"iptables", "filter", "INPUT"},
-		{"iptables", "filter", "FORWARD"},
-		{"iptables", "nat", "POSTROUTING"},
-		{"ip6tables", "filter", "FORWARD"},
-		{"ip6tables", "nat", "POSTROUTING"},
-	}
-	for _, ref := range refs {
-		args := []string{"-w"}
-		if ref.table != "" {
-			args = append(args, "-t", ref.table)
-		}
-		args = append(args, "-S", ref.chain)
-		out, err := run(ref.bin, args...)
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(out, "\n") {
-			if !strings.HasPrefix(line, "-A ") || !strings.Contains(line, "homing-core-") {
-				continue
-			}
-			fields := strings.Fields(line)
-			if len(fields) < 3 {
-				continue
-			}
-			del := []string{"-w"}
-			if ref.table != "" {
-				del = append(del, "-t", ref.table)
-			}
-			del = append(del, "-D", ref.chain)
-			del = append(del, fields[2:]...)
-			_, _ = run(ref.bin, del...)
-		}
-	}
-}
-
-// sysctlWarned 避免每 10 秒 reconcile 都重复打印同一条权限提示。
-var (
-	sysctlWarnMu sync.Mutex
-	sysctlWarned = map[string]bool{}
-)
-
-func sysctlKey(path string) string {
-	return strings.ReplaceAll(strings.TrimPrefix(path, "/proc/sys/"), "/", ".")
-}
-
-// ensureSysctl 在值不符时尝试写入；没有权限就提示一次，交给宿主机 sysctl 负责。
-// 单容器/多容器两种部署都适用：
-//   - core 有权限（root/privileged/root init）：自动写入；
-//   - core 没有权限（非 root 且未给 DAC_OVERRIDE）：只提示，不阻塞启动。
-func ensureSysctl(path, value string) {
-	if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) == value {
-		return
-	}
-	if err := os.WriteFile(path, []byte(value), 0o644); err == nil {
-		sysctlWarnMu.Lock()
-		delete(sysctlWarned, path)
-		sysctlWarnMu.Unlock()
-		return
-	} else {
-		sysctlWarnMu.Lock()
-		already := sysctlWarned[path]
-		sysctlWarned[path] = true
-		sysctlWarnMu.Unlock()
-		if already {
-			return
-		}
-		key := sysctlKey(path)
-		switch {
-		case os.IsNotExist(err):
-			log.Printf("sysctl %s 不存在（宿主机可能未启用 IPv6）", key)
-		case os.IsPermission(err):
-			log.Printf("无法写入 %s=%s（权限不足）；如果宿主机已预置该值可忽略，否则请在宿主机执行: sysctl -w %s=%s，或让 core 以 root/privileged 运行", path, value, key, value)
-		default:
-			log.Printf("设置 %s=%s 失败: %v（宿主机已预置时可忽略）", path, value, err)
-		}
-	}
-}
-
-func ensureNAT() {
-	out := detectOutIface()
-	ensureSysctl("/proc/sys/net/ipv4/ip_forward", "1")
-	ensureSysctl("/proc/sys/net/ipv6/conf/all/forwarding", "1")
-	ensureSysctl("/proc/sys/net/ipv4/conf/all/src_valid_mark", "1")
-
-	port := strconv.Itoa(data.ListenPort)
-	ensureIPT("iptables", "nat", "POSTROUTING", []string{
-		"-s", data.IPv4CIDR, "-o", out,
-		"-m", "comment", "--comment", "homing-core-nat", "-j", "MASQUERADE",
-	})
-	ensureIPT("iptables", "filter", "INPUT", []string{
-		"-p", "udp", "--dport", port,
-		"-m", "comment", "--comment", "homing-core-in", "-j", "ACCEPT",
-	})
-	ensureIPT("iptables", "filter", "FORWARD", []string{
-		"-i", *iface, "-m", "comment", "--comment", "homing-core-fwd", "-j", "ACCEPT",
-	})
-	ensureIPT("iptables", "filter", "FORWARD", []string{
-		"-o", *iface, "-m", "comment", "--comment", "homing-core-fwd", "-j", "ACCEPT",
-	})
-
-	// IPv6 NAT66
-	ensureIPT("ip6tables", "nat", "POSTROUTING", []string{
-		"-s", data.IPv6CIDR, "-o", out,
-		"-m", "comment", "--comment", "homing-core-nat6", "-j", "MASQUERADE",
-	})
-	ensureIPT("ip6tables", "filter", "FORWARD", []string{
-		"-i", *iface, "-m", "comment", "--comment", "homing-core-fwd6", "-j", "ACCEPT",
-	})
-	ensureIPT("ip6tables", "filter", "FORWARD", []string{
-		"-o", *iface, "-m", "comment", "--comment", "homing-core-fwd6", "-j", "ACCEPT",
-	})
-}
+// ---------------- 配置变更标记 ----------------
 
 func markConfigDirty() {
 	configDirtyMu.Lock()
@@ -532,44 +385,6 @@ func takeConfigDirty() bool {
 	configDirty = false
 	configDirtyMu.Unlock()
 	return d
-}
-
-func reconcile() error {
-	if err := ensureLink(); err != nil {
-		return err
-	}
-	if takeConfigDirty() {
-		if err := configureDevice(); err != nil {
-			markConfigDirty() // 下次重试
-			return err
-		}
-	}
-	ensureAddrs()
-	ensureNAT()
-	refreshStats()
-	return nil
-}
-
-func refreshStats() {
-	c, err := wgctrl.New()
-	if err != nil {
-		return
-	}
-	defer c.Close()
-	dev, err := c.Device(*iface)
-	if err != nil {
-		return
-	}
-	statMu.Lock()
-	defer statMu.Unlock()
-	stats = map[string]peerStat{}
-	for _, p := range dev.Peers {
-		st := peerStat{Rx: p.ReceiveBytes, Tx: p.TransmitBytes, Handshake: p.LastHandshakeTime}
-		if p.Endpoint != nil {
-			st.Endpoint = p.Endpoint.String()
-		}
-		stats[p.PublicKey.String()] = st
-	}
 }
 
 // ---------------- HTTP API ----------------
@@ -618,17 +433,19 @@ func findClient(id int) *Client {
 	return nil
 }
 
-func nextIPs() (string, string) {
+// nextIPsFrom 按已用末位分配一对 IPv4/IPv6 地址：网络地址+2 起，跳过已占用末位。
+// 做成纯函数便于单测；调用方应在 dataMu 锁内调用。
+func nextIPsFrom(clients []Client, v4cidr, v6cidr string) (string, string) {
 	used := map[int]bool{}
-	for _, c := range data.Clients {
+	for _, c := range clients {
 		if i := lastOctet(c.IPv4); i > 0 {
 			used[i] = true
 		}
 	}
-	// 网段以 data.IPv4CIDR / data.IPv6CIDR 为准（管理台可以改隧道网段，
+	// 网段以 v4cidr/v6cidr 为准（管理台可以改隧道网段，
 	// 改完后新建的客户端必须落在新网段里）。
 	base4 := uint32(0)
-	if _, n, err := net.ParseCIDR(data.IPv4CIDR); err == nil {
+	if _, n, err := net.ParseCIDR(v4cidr); err == nil {
 		if v, ok := ipv4Uint32(n.IP); ok {
 			base4 = v
 		}
@@ -637,7 +454,7 @@ func nextIPs() (string, string) {
 		base4 = 0x0a080000 // 10.8.0.0
 	}
 	base6 := net.ParseIP("fdcc:ad94:bacf:61a4::cafe:0").To16()
-	if _, n, err := net.ParseCIDR(data.IPv6CIDR); err == nil {
+	if _, n, err := net.ParseCIDR(v6cidr); err == nil {
 		if v := n.IP.To16(); v != nil {
 			base6 = v
 		}
@@ -668,7 +485,7 @@ func lastOctet(ip string) int {
 func handleClients(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "GET":
-		refreshStats()
+		// 统计由后台每 5s 刷新缓存，这里只拷贝缓存，不再同步跑 wgctrl。
 		dataMu.Lock()
 		clients := make([]map[string]interface{}, 0, len(data.Clients))
 		for _, c := range data.Clients {
@@ -695,17 +512,19 @@ func handleClients(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		psk, _ := wgtypes.GenerateKey()
-		v4, v6 := nextIPs()
+		dataMu.Lock()
+		v4, v6 := nextIPsFrom(data.Clients, data.IPv4CIDR, data.IPv6CIDR)
 		if v4 == "" {
+			dataMu.Unlock()
 			writeJSON(w, 409, map[string]string{"error": "地址池已满"})
 			return
 		}
-		dataMu.Lock()
 		c := Client{
 			ID: data.NextID, Name: name, PrivateKey: priv.String(),
 			PublicKey: priv.PublicKey().String(), PresharedKey: psk.String(),
 			IPv4: v4, IPv6: v6, Enabled: true, PersistentKeepalive: 25,
-			DNS: data.DNS, AllowedIPs: []string{"0.0.0.0/0", "::/0"}, CreatedAt: time.Now().Unix(),
+			DNS: append([]string(nil), data.DNS...), AllowedIPs: []string{"0.0.0.0/0", "::/0"},
+			CreatedAt: time.Now().Unix(),
 		}
 		data.NextID++
 		data.Clients = append(data.Clients, c)
@@ -724,16 +543,14 @@ func handleClients(w http.ResponseWriter, r *http.Request) {
 
 func handleClientByID(w http.ResponseWriter, r *http.Request, idStr string) {
 	id, _ := strconv.Atoi(idStr)
-	dataMu.Lock()
-	c := findClient(id)
-	dataMu.Unlock()
-	if c == nil {
-		writeJSON(w, 404, map[string]string{"error": "客户端不存在"})
-		return
-	}
 	switch r.Method {
 	case "DELETE":
 		dataMu.Lock()
+		if findClient(id) == nil {
+			dataMu.Unlock()
+			writeJSON(w, 404, map[string]string{"error": "客户端不存在"})
+			return
+		}
 		out := data.Clients[:0]
 		for _, x := range data.Clients {
 			if x.ID != id {
@@ -751,6 +568,12 @@ func handleClientByID(w http.ResponseWriter, r *http.Request, idStr string) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		peerDirty := false
 		dataMu.Lock()
+		c := findClient(id)
+		if c == nil {
+			dataMu.Unlock()
+			writeJSON(w, 404, map[string]string{"error": "客户端不存在"})
+			return
+		}
 		if v, ok := req["name"].(string); ok && strings.TrimSpace(v) != "" {
 			c.Name = v
 		}
@@ -790,8 +613,8 @@ func handleClientByID(w http.ResponseWriter, r *http.Request, idStr string) {
 		}
 		dataMu.Unlock()
 		_ = saveData()
-		// 只有会影响服务端 WireGuard peer 的字段才重建 peer；改代理开关/备注/DNS
-		// 等不需要 ReplacePeers，避免切一下代理就把所有客户端会话重置。
+		// 只有会影响服务端 WireGuard peer 的字段才触发内核校准；改代理开关/备注/DNS
+		// 等不需要动 peer，避免切一下代理就把客户端会话重置。
 		if peerDirty {
 			markConfigDirty()
 			_ = reconcile()
@@ -904,6 +727,8 @@ func handleInterface(w http.ResponseWriter, r *http.Request) {
 			markConfigDirty()
 			_ = reconcile()
 		}
+		// 端口变更同步写 /data/core-port；内容一致时不会重复写。
+		syncCorePortFile(currentListenPort())
 		writeJSON(w, 200, out)
 	default:
 		http.Error(w, "method not allowed", 405)
@@ -961,7 +786,10 @@ func handleUserConfig(w http.ResponseWriter, r *http.Request) {
 
 func startAPI() {
 	mux := http.NewServeMux()
+	// /healthz 保持 liveness 语义：只要能响应就返回 "ok"，兼容旧健康检查脚本。
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	// /readyz 是 1.3.0 新增的功能级就绪检查（读 reconcile 缓存，不 fork 系统命令）。
+	mux.HandleFunc("/readyz", handleReadyz)
 	mux.HandleFunc("/api/auth/password", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: "homing", Value: "ok", Path: "/"})
 		writeJSON(w, 200, map[string]interface{}{"ok": true})
@@ -994,20 +822,8 @@ func startAPI() {
 	})
 	mux.HandleFunc("/api/admin/interface", handleInterface)
 	mux.HandleFunc("/api/admin/userconfig", handleUserConfig)
-	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
-		statMu.Lock()
-		n := len(stats)
-		statMu.Unlock()
-		dataMu.Lock()
-		cl := len(data.Clients)
-		port := data.ListenPort
-		dataMu.Unlock()
-		writeJSON(w, 200, map[string]interface{}{
-			"iface": *iface, "listenPort": port, "clients": cl,
-			"peersWithStats": n, "uptimeSeconds": int64(time.Since(startedAt).Seconds()),
-		})
-	})
-	log.Printf("homing-core API listening on %s（iface=%s port=%d）", *apiAddr, *iface, data.ListenPort)
+	mux.HandleFunc("/api/status", handleStatus)
+	log.Printf("homing-core %s API listening on %s（iface=%s port=%d）", Version, *apiAddr, *iface, currentListenPort())
 	if err := http.ListenAndServe(*apiAddr, mux); err != nil {
 		log.Fatalf("API 监听失败: %v", err)
 	}
@@ -1015,48 +831,12 @@ func startAPI() {
 
 var startedAt = time.Now()
 
-// ---------------- 隧道内健康探测（给客户端做快速故障检测） ----------------
-//
-// 客户端每 12s 往 10.8.0.1:51824 发一个小 UDP 包，这里原样回显；
-// 连续 3 次（约 36s）收不到回包，客户端就判定隧道数据面已断并开始恢复，
-// 不再干等 隧道 握手 180s 超时。
-func startProbeEcho() {
-	if *probePort == 0 {
-		return
-	}
-	// host 网络下只监听隧道口地址，避免把探针回显暴露到宿主机所有网卡。
-	bindIP := data.AddressV4
-	if i := strings.IndexByte(bindIP, '/'); i > 0 {
-		bindIP = bindIP[:i]
-	}
-	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(bindIP, strconv.Itoa(*probePort)))
-	if err != nil {
-		log.Printf("隧道探针地址无效: %v", err)
-		return
-	}
-	conn, err := net.ListenUDP("udp", addr)
-	if err != nil {
-		log.Printf("隧道探针端口 %d 监听失败: %v", *probePort, err)
-		return
-	}
-	log.Printf("隧道探针回显 listening on %s（客户端探测 %s:%d）", conn.LocalAddr(), bindIP, *probePort)
-	go func() {
-		buf := make([]byte, 512)
-		for {
-			n, from, err := conn.ReadFromUDP(buf)
-			if err != nil {
-				continue
-			}
-			_, _ = conn.WriteToUDP(buf[:n], from)
-		}
-	}()
-}
-
 // ---------------- main ----------------
 
 func main() {
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.Printf("homing-core %s 启动（iface=%s api=%s）", Version, *iface, *apiAddr)
 
 	if err := loadData(); err != nil {
 		log.Fatalf("%v", err)
@@ -1064,14 +844,20 @@ func main() {
 	if err := saveData(); err != nil {
 		log.Printf("写数据文件失败（可能是权限问题）: %v", err)
 	}
+	// 启动时先清掉上次运行遗留的、带 homing-core 注释的旧规则，避免端口/网段变化后残留。
 	cleanupOwnedRules()
 	if err := reconcile(); err != nil {
 		log.Fatalf("初始化隧道失败: %v", err)
 	}
-	log.Printf("homing-core 就绪：接口 %s，端口 %d，IPv4 网段 %s（服务端 %s），DNS %s，客户端 %d 个，NAT 出口 %s",
-		*iface, data.ListenPort, data.IPv4CIDR, data.AddressV4, strings.Join(data.DNS, ","), len(data.Clients), detectOutIface())
+	// 启动成功：确保 /data/core-port 与当前监听端口一致（reconcile 内已做过内容比对）。
+	syncCorePortFile(currentListenPort())
+
+	snap := snapshotData()
+	log.Printf("homing-core %s 就绪：接口 %s，端口 %d，IPv4 网段 %s（服务端 %s），DNS %s，客户端 %d 个，NAT 出口 %s",
+		Version, *iface, snap.ListenPort, snap.IPv4CIDR, snap.AddressV4, strings.Join(snap.DNS, ","), len(snap.Clients), detectOutIface())
 
 	startProbeEcho()
+	startStatsRefresher()
 
 	// 正常退出（docker stop / sv restart）时清掉自己写的 iptables 规则，
 	// 避免宿主网络模式下残留 NAT/FORWARD 规则。
@@ -1088,9 +874,20 @@ func main() {
 		go func() {
 			t := time.NewTicker(*reconcileEvery)
 			defer t.Stop()
+			lastErr := ""
 			for range t.C {
-				if err := reconcile(); err != nil {
-					log.Printf("reconcile 失败: %v", err)
+				err := reconcile()
+				if err != nil {
+					msg := err.Error()
+					if msg != lastErr {
+						log.Printf("reconcile 失败: %v", err)
+						lastErr = msg
+					}
+					continue
+				}
+				if lastErr != "" {
+					log.Printf("reconcile 已恢复")
+					lastErr = ""
 				}
 			}
 		}()

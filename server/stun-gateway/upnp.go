@@ -31,6 +31,10 @@ type upnpState struct {
 	ExternalIP   string    `json:"externalIp,omitempty"`
 	LastOK       time.Time `json:"lastOk,omitempty"`
 	LastErr      string    `json:"lastErr,omitempty"`
+
+	// 内部用：续租/删除映射时定位 SOAP 服务（不对外暴露）
+	CtrlURL     string `json:"-"`
+	ServiceType string `json:"-"`
 }
 
 var (
@@ -55,11 +59,33 @@ func upnpLoop() {
 	setUPnP(func(s *upnpState) { s.Enabled = true })
 	for {
 		if err := upnpEnsureOnce(); err != nil {
-			setUPnP(func(s *upnpState) { s.LastErr = err.Error() })
-			log.Printf("UPnP: %v", err)
+			// 失败时清空成功态：状态页/自检页不再显示一个已经不存在的映射。
+			setUPnP(func(s *upnpState) {
+				s.ExternalPort = 0
+				s.LastOK = time.Time{}
+				s.LastErr = err.Error()
+			})
+			log.Printf("UPnP：%v", err)
 		}
 		time.Sleep(*upnpInterval)
 	}
+}
+
+// upnpShutdown 进程退出前删除本进程建立的映射，避免路由器上留下孤儿端口。
+func upnpShutdown() {
+	st := upnpSnapshot()
+	if !st.Enabled || st.ExternalPort == 0 || st.CtrlURL == "" {
+		return
+	}
+	if err := upnpDeleteMapping(st.CtrlURL, st.ServiceType, st.ExternalPort); err != nil {
+		log.Printf("UPnP：退出时删除映射 %d/UDP 失败：%v", st.ExternalPort, err)
+		return
+	}
+	log.Printf("UPnP：已删除映射 %d/UDP", st.ExternalPort)
+	setUPnP(func(s *upnpState) {
+		s.ExternalPort = 0
+		s.LastOK = time.Time{}
+	})
 }
 
 // localListenPort 返回实际绑定的本地 UDP 端口（-listen 为 :0 时由内核分配，
@@ -91,7 +117,22 @@ func upnpEnsureOnce() error {
 			continue
 		}
 		internalPort := localListenPort()
-		extPort, err := chooseAndMap(ctrl, svc, localIP, internalPort)
+
+		// 内部端口变化（例如 settings 改了 stunPort）：先删掉旧映射，避免路由器上留孤儿条目。
+		prev := upnpSnapshot()
+		if prev.ExternalPort > 0 && prev.CtrlURL == ctrl && prev.InternalPort > 0 && prev.InternalPort != internalPort {
+			if derr := upnpDeleteMapping(prev.CtrlURL, prev.ServiceType, prev.ExternalPort); derr != nil {
+				log.Printf("UPnP：删除旧内网端口映射（%d -> %d）失败：%v", prev.ExternalPort, prev.InternalPort, derr)
+			} else {
+				log.Printf("UPnP：内网端口从 %d 变为 %d，已删除旧映射 %d/UDP", prev.InternalPort, internalPort, prev.ExternalPort)
+			}
+			setUPnP(func(s *upnpState) {
+				s.ExternalPort = 0
+				s.LastOK = time.Time{}
+			})
+		}
+
+		extPort, err := ensureAndMap(ctrl, svc, localIP, internalPort)
 		if err != nil {
 			lastErr = err
 			continue
@@ -99,6 +140,8 @@ func upnpEnsureOnce() error {
 		extIP, _ := upnpGetExternalIP(ctrl, svc)
 		setUPnP(func(s *upnpState) {
 			s.IGD = loc
+			s.CtrlURL = ctrl
+			s.ServiceType = svc
 			s.InternalIP = localIP
 			s.InternalPort = internalPort
 			s.ExternalPort = extPort
@@ -106,15 +149,15 @@ func upnpEnsureOnce() error {
 			s.LastOK = time.Now()
 			s.LastErr = ""
 		})
-		log.Printf("UPnP: 映射已建立 %d/UDP -> %s:%d（路由器 %s，WAN IP %s）",
+		log.Printf("UPnP：映射已建立 %d/UDP -> %s:%d（路由器 %s，WAN IP %s）",
 			extPort, localIP, internalPort, host, extIP)
 		// 用 STUN 结果对比：静态外部端口和 STUN 看到的一致，说明上层没再改写端口
 		if ep := getEndpoint(); ep != nil {
 			if p, err := strconv.Atoi(strings.TrimSpace(ep.Address[strings.LastIndex(ep.Address, ":")+1:])); err == nil {
 				if p != extPort {
-					log.Printf("UPnP: 注意，公网 STUN 端口 %d 与路由器外部端口 %d 不一致 —— 上层还有一层 NAT 改写了端口，静态映射不会直达公网", p, extPort)
+					log.Printf("UPnP：注意，公网 STUN 端口 %d 与路由器外部端口 %d 不一致 —— 上层还有一层 NAT 改写了端口，静态映射不会直达公网", p, extPort)
 				} else {
-					log.Printf("UPnP: 公网 STUN 端口与路由器外部端口一致（%d），静态映射直达公网", extPort)
+					log.Printf("UPnP：公网 STUN 端口与路由器外部端口一致（%d），静态映射直达公网", extPort)
 				}
 			}
 		}
@@ -344,8 +387,70 @@ func upnpGetExternalIP(ctrlURL, serviceType string) (string, error) {
 	return "", fmt.Errorf("响应里没有 NewExternalIPAddress")
 }
 
-// chooseAndMap 先试与本地端口相同的外部端口，占用则随机换几个。
-func chooseAndMap(ctrlURL, serviceType, internalIP string, internalPort int) (int, error) {
+// xmlValue 从 SOAP 响应里取一个简单标签的文本值。
+func xmlValue(text, tag string) string {
+	open := "<" + tag + ">"
+	closeTag := "</" + tag + ">"
+	i := strings.Index(text, open)
+	if i < 0 {
+		return ""
+	}
+	rest := text[i+len(open):]
+	j := strings.Index(rest, closeTag)
+	if j < 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[:j])
+}
+
+// isUPnPNoSuchEntry 判断 SOAP 错误是否是「映射不存在」（UPnP 错误码 714），
+// 首次建映射时路由器会这样返回，属于正常分支而非故障。
+func isUPnPNoSuchEntry(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "714") || strings.Contains(msg, "nosuchentry")
+}
+
+// upnpGetMapping 查询指定外部端口当前的 UDP 映射（GetSpecificPortMappingEntry）。
+// 返回内网客户端、内网端口与是否启用；映射不存在时错误满足 isUPnPNoSuchEntry。
+func upnpGetMapping(ctrlURL, serviceType string, externalPort int) (internalClient string, internalPort int, enabled bool, err error) {
+	args := []string{
+		"<NewRemoteHost></NewRemoteHost>",
+		fmt.Sprintf("<NewExternalPort>%d</NewExternalPort>", externalPort),
+		"<NewProtocol>UDP</NewProtocol>",
+	}
+	text, err := soapCall(ctrlURL, serviceType, "GetSpecificPortMappingEntry", args)
+	if err != nil {
+		return "", 0, false, err
+	}
+	internalClient = xmlValue(text, "NewInternalClient")
+	if internalClient == "" {
+		return "", 0, false, fmt.Errorf("映射响应缺少 NewInternalClient")
+	}
+	internalPort, _ = strconv.Atoi(xmlValue(text, "NewInternalPort"))
+	enabled = strings.TrimSpace(xmlValue(text, "NewEnabled")) != "0"
+	return internalClient, internalPort, enabled, nil
+}
+
+// upnpDeleteMapping 删除指定外部端口的 UDP 映射（UPnP 幂等清理用）。
+func upnpDeleteMapping(ctrlURL, serviceType string, externalPort int) error {
+	args := []string{
+		"<NewRemoteHost></NewRemoteHost>",
+		fmt.Sprintf("<NewExternalPort>%d</NewExternalPort>", externalPort),
+		"<NewProtocol>UDP</NewProtocol>",
+	}
+	_, err := soapCall(ctrlURL, serviceType, "DeletePortMapping", args)
+	return err
+}
+
+// ensureAndMap 幂等建立/续租映射：
+//   - 先用 GetSpecificPortMappingEntry 校验该外部端口已有映射；
+//   - 内网 IP/端口一致 → 调 AddPortMapping 续租（路由器重启后也能自动恢复）；
+//   - 不一致（旧进程残留）→ 先删旧条目再重建；
+//   - 不存在 → 直接新建。
+func ensureAndMap(ctrlURL, serviceType, internalIP string, internalPort int) (int, error) {
 	var candidates []int
 	if *upnpExternalPort > 0 {
 		candidates = append(candidates, *upnpExternalPort)
@@ -359,11 +464,43 @@ func chooseAndMap(ctrlURL, serviceType, internalIP string, internalPort int) (in
 	}
 	var lastErr error
 	for _, p := range candidates {
-		if err := upnpAddMapping(ctrlURL, serviceType, internalIP, p, internalPort); err != nil {
-			lastErr = err
-			continue
+		existingClient, existingPort, enabled, err := upnpGetMapping(ctrlURL, serviceType, p)
+		switch {
+		case err == nil:
+			if existingClient == internalIP && existingPort == internalPort && enabled {
+				// 已存在且一致：重发 AddPortMapping 续租（部分路由器/租约场景需要刷新）
+				if aerr := upnpAddMapping(ctrlURL, serviceType, internalIP, p, internalPort); aerr != nil {
+					lastErr = aerr
+					continue
+				}
+				return p, nil
+			}
+			// 指向别的内网 IP/端口：先删除旧条目再重建，避免路由器上留脏映射
+			if derr := upnpDeleteMapping(ctrlURL, serviceType, p); derr != nil {
+				lastErr = fmt.Errorf("删除旧映射 %d/UDP 失败: %w", p, derr)
+				continue
+			}
+			if aerr := upnpAddMapping(ctrlURL, serviceType, internalIP, p, internalPort); aerr != nil {
+				lastErr = aerr
+				continue
+			}
+			return p, nil
+		case isUPnPNoSuchEntry(err):
+			if aerr := upnpAddMapping(ctrlURL, serviceType, internalIP, p, internalPort); aerr != nil {
+				lastErr = aerr
+				continue
+			}
+			return p, nil
+		default:
+			// 部分路由器不支持 GetSpecificPortMappingEntry（返回 500/501/402 等），
+			// 不能因此放弃整个 UPnP：直接尝试 AddPortMapping（旧版 1.2.x 的行为）。
+			// 如果该外部端口已被别的设备占用，Add 会报 718，继续尝试下一个候选端口。
+			if aerr := upnpAddMapping(ctrlURL, serviceType, internalIP, p, internalPort); aerr != nil {
+				lastErr = fmt.Errorf("查询失败(%v)，直接映射也失败: %w", err, aerr)
+				continue
+			}
+			return p, nil
 		}
-		return p, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("没有可用外部端口")

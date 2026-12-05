@@ -447,12 +447,24 @@ details.more .more-body{margin-top:7px;font-size:11.5px;line-height:1.7;color:va
               <div class="hero-label">当前连接端点 <span id="ep-badge"></span></div>
               <div class="hero-addr" id="ep-addr">—</div>
               <div class="hero-sub" id="ep-sub">等待 STUN 发现…</div>
+              <div class="hero-sub" id="ep-health" style="margin-top:4px"></div>
               <div class="hero-v6">IPv6 直连：<span class="mono" id="ep-v6">—</span></div>
             </div>
             <div class="hero-actions">
               <button class="btn" onclick="copyText(document.getElementById('ep-addr').textContent)">复制地址</button>
               <button class="btn primary" onclick="applyEndpoint()">写入客户端配置</button>
             </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div><h3>系统自愈</h3><span class="hint">15 秒对账 · 组件健康与最近事件</span></div>
+            <span class="badge neutral" id="health-state">连接中…</span>
+          </div>
+          <div class="card-body">
+            <div class="row" id="health-components" style="gap:10px"></div>
+            <div class="timeline" id="health-events" style="padding:10px 0 0"></div>
+            <div class="muted" id="health-updated" style="font-size:11.5px;margin-top:8px"></div>
           </div>
         </div>
         <div class="card">
@@ -850,7 +862,7 @@ details.more .more-body{margin-top:7px;font-size:11.5px;line-height:1.7;color:va
 
 <script>
 'use strict';
-const S = { data:null, page:'overview', qrId:null, timer:null, egressMode:'tun' };
+const S = { data:null, page:'overview', qrId:null, timer:null, egressMode:'tun', health:null, healthTimer:null };
 
 /* ---------- 基础工具 ---------- */
 const $ = id => document.getElementById(id);
@@ -923,7 +935,7 @@ initTheme();
 $('theme-btn').addEventListener('click', toggleTheme);
 
 /* ---------- 登录 ---------- */
-function showLogin() { $('login').classList.remove('hidden'); $('app').classList.add('hidden'); stopTimer(); }
+function showLogin() { $('login').classList.remove('hidden'); $('app').classList.add('hidden'); stopTimer(); stopHealthTimer(); }
 function showApp() { $('login').classList.add('hidden'); $('app').classList.remove('hidden'); }
 
 let pendingTicket = null;
@@ -963,7 +975,8 @@ async function doLogin2fa() {
 
 async function enterApp() {
   showApp(); await refresh(false); await loadConfig(); await loadAccount(); await loadNetwork();
-  await loadClientProbe(); await loadConnectSettings(); await loadEgress(); await loadSystemSettings(); startTimer();
+  await loadClientProbe(); await loadConnectSettings(); await loadEgress(); await loadSystemSettings();
+  await loadHealth(); startTimer(); startHealthTimer();
 }
 
 $('pw').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
@@ -998,13 +1011,23 @@ document.querySelectorAll('.nav a').forEach(a => a.addEventListener('click', e =
 /* ---------- 刷新 ---------- */
 function startTimer() { stopTimer(); S.timer = setInterval(() => refresh(false), 5000); }
 function stopTimer() { if (S.timer) { clearInterval(S.timer); S.timer = null; } }
+/* 系统自愈卡片：独立 10s 拉 /api/health，和 5s 概览刷新解耦 */
+function startHealthTimer() { stopHealthTimer(); S.healthTimer = setInterval(() => loadHealth(), 10000); }
+function stopHealthTimer() { if (S.healthTimer) { clearInterval(S.healthTimer); S.healthTimer = null; } }
+
+async function loadHealth() {
+  try {
+    S.health = await api('/api/health');
+    renderHealth();
+  } catch (e) {}
+}
 
 async function refresh(manual) {
   let d;
   try { d = await api('/api/overview'); } catch (e) { return; }
   S.data = d;
   if ($('pw-warn')) $('pw-warn').style.display = d.defaultPassword ? '' : 'none';
-  if (manual) toast('已刷新', 'ok');
+  if (manual) { toast('已刷新', 'ok'); loadHealth(); }
   // 侧边栏健康
   const st = d.stun || {}, cur = st.current || null;
   const lastOk = st.lastStunOk ? new Date(st.lastStunOk).getTime() : 0;
@@ -1065,6 +1088,22 @@ function render() {
   // 端点卡
   $('ep-addr').textContent = epAddr;
   $('ep-sub').textContent = (epAddr.startsWith('[') ? 'IPv6' : 'IPv4') + ' 端点 · 按优先级写入新客户端' + (cur ? ' · 更新于 ' + fmtTime(cur.updated_at) : '');
+  // STUN 健康细节：端点年龄 / 最近打洞年龄 / 错误（stunError 不再静默）
+  if ($('ep-health')) {
+    const sh = d.stunHealth || {};
+    const parts = [];
+    if (sh.endpointAgeSeconds != null && sh.endpointAgeSeconds >= 0) parts.push('端点年龄 ' + sh.endpointAgeSeconds + ' 秒');
+    if (sh.lastStunOkAgeSeconds != null && sh.lastStunOkAgeSeconds >= 0) {
+      parts.push('STUN 保活 ' + sh.lastStunOkAgeSeconds + ' 秒前');
+    } else {
+      parts.push('还没有成功打洞');
+    }
+    const stunErr = sh.error || d.stunError || '';
+    if (stunErr) parts.push('⚠ ' + stunErr);
+    $('ep-health').textContent = parts.join(' · ');
+    $('ep-health').style.color = stunErr ? 'var(--warn)' : '';
+    $('ep-health').title = stunErr || ('最近打洞：' + (st.lastStunOk ? fmtTime(st.lastStunOk) : '从未'));
+  }
   $('ep-badge').innerHTML = modeDirect
     ? '<span class="badge ok">● 直连</span>'
     : (ok ? '<span class="badge ok">● 正常</span>' : (cur ? '<span class="badge warn">● 保活超时</span>' : '<span class="badge bad">● 未发现</span>'));
@@ -1127,6 +1166,43 @@ function tlItem(e) {
   return '<div class="tl-item"><div class="tl-dot"></div><div class="tl-main"><div class="tl-title">' + esc(e.address) + '</div><div class="tl-sub">' + fmtTime(e.updated_at) + ' · 来源 ' + esc(e.source || 'stun') + '</div></div></div>';
 }
 function empty(text) { return '<div class="empty">' + iconEmpty + '<div>' + esc(text) + '</div></div>'; }
+
+/* ---------- 系统自愈（/api/health） ---------- */
+const HEALTH_LABEL = { ok:'正常', degraded:'降级', failed:'故障', unknown:'未知' };
+const HEALTH_BADGE = { ok:'ok', degraded:'warn', failed:'bad', unknown:'warn' };
+const HEALTH_DOT = { ok:'ok', degraded:'warn', failed:'bad', unknown:'warn' };
+
+function renderHealth() {
+  const h = S.health;
+  if (!h || !$('health-components')) return;
+  const comps = h.components || [];
+  $('health-components').innerHTML = comps.map(c => {
+    const st = c.status || 'unknown';
+    const tip = [c.detail || '', c.lastOk ? '最近正常 ' + fmtTime(c.lastOk) : '', c.restarts ? '重启 ' + c.restarts + ' 次' : '']
+      .filter(Boolean).join(' · ');
+    return '<span class="kv" title="' + esc(tip) + '"><span class="dot ' + (HEALTH_DOT[st] || 'warn') + '"></span><b>' +
+      esc(c.name) + '</b><span class="badge ' + (HEALTH_BADGE[st] || 'neutral') + '">' +
+      (HEALTH_LABEL[st] || esc(st)) + '</span></span>';
+  }).join('') || '<span class="muted" style="font-size:12px">暂无组件状态</span>';
+  const overall = h.status || 'unknown';
+  const hs = $('health-state');
+  hs.className = 'badge ' + (HEALTH_BADGE[overall] || 'neutral');
+  hs.textContent = (HEALTH_LABEL[overall] || '未知') + (h.healthdReachable === false ? ' · healthd 不可达' : '');
+  hs.title = h.healthdReachable === false ? 'homing-healthd 未运行或不可达，仅显示 admin 自身检查' : '来自 homing-healthd /status 聚合';
+  const events = (h.events || []).slice(-5).reverse();
+  $('health-events').innerHTML = events.length ? events.map(e => {
+    const bad = e.ok === false;
+    return '<div class="tl-item"><div class="tl-dot"' + (bad ? ' style="background:var(--bad);box-shadow:0 0 0 4px var(--bad-soft)"' : '') +
+      '></div><div class="tl-main"><div class="tl-title">' + esc(e.component || 'admin') + ' · ' + esc(e.action || '') + '</div><div class="tl-sub">' +
+      fmtTime(e.at) + (e.reason ? ' · ' + esc(e.reason) : '') +
+      (e.detail ? ' · ' + esc(String(e.detail).slice(0, 160)) : '') + '</div></div></div>';
+  }).join('') : empty('暂无自愈事件');
+  const upd = [];
+  if (h.updatedAt) upd.push('状态更新 ' + fmtTime(h.updatedAt));
+  if (h.lastReconcile) upd.push('自愈对账 ' + fmtAgo(h.lastReconcile));
+  if (h.version) upd.push('版本 ' + h.version);
+  $('health-updated').textContent = upd.join(' · ');
+}
 
 function renderClients() {
   const clients = (S.data && S.data.clients) || [];
@@ -1552,26 +1628,62 @@ function renderEgressFields() {
 }
 
 function renderEgressStatus(st) {
-  const map = {running: '运行中', exited: '已停止', missing: '未创建'};
+  const map = {running: '运行中', exited: '已停止', missing: '未创建', unknown: '未知', 'docker-unavailable': 'Docker 不可用'};
   const mode = st.mode === 'remote' ? 'remote' : 'tun';
   const container = st.container || 'missing';
+  const up = st.upstream || null;
   const badges = [
     '<span class="badge neutral">' + (mode === 'remote' ? '远程代理' : '本机 TUN') + '</span>',
-    '<span class="badge ' + (container === 'running' ? 'ok' : 'neutral') + '">出口 ' + (map[container] || container) + '</span>'
+    '<span class="badge ' + (container === 'running' ? 'ok' : (container === 'unknown' ? 'neutral' : 'warn')) + '">出口 ' + (map[container] || esc(container)) + '</span>'
   ];
   if (mode === 'remote') {
     const pc = st.proxyContainer || 'missing';
-    badges.push('<span class="badge ' + (pc === 'running' ? 'ok' : 'warn') + '">代理 ' + (map[pc] || pc) + '</span>');
+    badges.push('<span class="badge ' + (pc === 'running' ? 'ok' : 'warn') + '">代理 ' + (map[pc] || esc(pc)) + '</span>');
+    // 代理心跳（proxy-runner 每 2s 写，20s 新鲜窗口）：ok 绿 / 过期红 / 未知灰
+    const age = st.proxyHeartbeatAgeSeconds;
+    const fresh = !!st.proxyHeartbeatFresh;
+    if (age != null && age >= 0) {
+      badges.push('<span class="badge ' + (fresh ? 'ok' : 'bad') + '">代理心跳 ' + (fresh ? '新鲜' : '过期 ' + age + ' 秒') + '</span>');
+    } else {
+      badges.push('<span class="badge neutral">代理心跳未知</span>');
+    }
+    // mihomo 上游延迟探测（每 60s 缓存一次）
+    if (up && up.at) {
+      if (up.ok) {
+        badges.push('<span class="badge ok">上游 ' + (up.delayMs != null ? up.delayMs + ' ms' : '可达') + '</span>');
+      } else {
+        badges.push('<span class="badge bad" title="' + esc(up.error || '') + '">上游探测失败</span>');
+      }
+    } else {
+      badges.push('<span class="badge neutral">上游探测未知</span>');
+    }
   }
   badges.push('<span class="badge ' + (st.tunReady ? 'ok' : 'warn') + '">' + (st.tunReady ? 'TUN 已就绪' : 'TUN 未发现') + '</span>');
   badges.push('<span class="badge ' + (st.rulesApplied ? 'ok' : 'warn') + '">' + (st.rulesApplied ? '规则已应用' : '规则未应用') + '</span>');
+  if (st.status) {
+    const cls = st.status === 'ok' ? 'ok' : (st.status === 'disabled' ? 'neutral' : (st.status === 'degraded' ? 'warn' : 'bad'));
+    const label = {ok:'状态正常', degraded:'状态降级', exited:'进程未运行', disabled:'未启用', unknown:'状态未知'}[st.status] || st.status;
+    badges.push('<span class="badge ' + cls + '" title="' + esc(st.degradedReason || '') + '">' + esc(label) + '</span>');
+  }
   if (st.clients != null) badges.push('<span class="badge neutral">' + (st.clients || 0) + ' 台走代理</span>');
   badges.push('<span class="badge neutral">IPv6 直连</span>');
   if ($('egress-badges')) $('egress-badges').innerHTML = badges.join('');
   if ($('egress-detail')) {
     let text = 'TUN：' + (st.tun || '—');
     if (st.dnsPort) text += ' · DNS 劫持 :' + st.dnsPort;
+    if (st.heartbeatAgeSeconds != null && st.heartbeatAgeSeconds >= 0) {
+      text += ' · 出口心跳：' + st.heartbeatAgeSeconds + ' 秒前' + (st.heartbeatFresh ? '' : '（过期）');
+    }
+    if (st.tunSrc) text += ' · TUN 源地址：' + st.tunSrc;
     if (st.clients != null) text += ' · 代理客户端：' + st.clients + ' 台';
+    if (st.proxyHeartbeatAgeSeconds != null && st.proxyHeartbeatAgeSeconds >= 0) {
+      text += ' · 代理心跳：' + st.proxyHeartbeatAgeSeconds + ' 秒前' + (st.proxyHeartbeatFresh ? '' : '（过期）');
+    }
+    if (up && up.at) {
+      if (up.ok) text += ' · 上游延迟：' + (up.delayMs != null ? up.delayMs + ' ms' : '可达') + '（' + fmtTime(up.at) + '）';
+      else text += ' · 上游探测失败：' + (up.error || '未知') + '（' + fmtTime(up.at) + '）';
+    }
+    if (st.degradedReason) text += ' · ' + st.degradedReason;
     text += ' · 更新时间：' + (st.updatedAt ? fmtTime(st.updatedAt) : '—');
     if (st.message) text += ' · ' + st.message;
     $('egress-detail').textContent = text;
@@ -1664,7 +1776,7 @@ async function savePort() {
   const single = !!S.allInOne;
   const hint = single
     ? '会热更新隧道核心端口，并自动重启打洞进程'
-    : '会重建 隧道核心 容器';
+    : '会热更新隧道核心端口，并重建打洞容器（stun）';
   if (!confirm('确认把隧道监听端口改为 ' + port + '？\n\n' + hint + '，所有客户端需要重新导出配置。')) return;
   $('if-state').textContent = single ? '正在应用…（约 2~5 秒）' : '正在重建容器…（约 5~10 秒）';
   try {
@@ -1851,7 +1963,8 @@ function fillDetectedV6() {
   try {
     await api('/api/overview');
     showApp(); await refresh(false); await loadConfig(); await loadAccount(); await loadNetwork();
-    await loadClientProbe(); await loadConnectSettings(); await loadEgress(); startTimer();
+    await loadClientProbe(); await loadConnectSettings(); await loadEgress(); await loadHealth();
+    startTimer(); startHealthTimer();
   } catch (e) { showLogin(); }
 })();
 </script>

@@ -1,0 +1,9 @@
+#!/bin/sh
+# healthd：功能级自愈守护（单容器模式由 runit 监督）。
+#   - all 模式：用 `sv force-stop + start` 重启 /etc/homing/services/<组件>；
+#   - split 模式：用 `docker restart <容器>` 重启同名容器（compose 里 command ["healthd"]）。
+# 健康状态与事件写在 /data/health/，HTTP 状态接口默认 127.0.0.1:51825。
+set -eu
+export DATA_DIR="${DATA_DIR:-/data}"
+export HOMING_MODE="${HOMING_MODE:-all}"
+exec /usr/local/bin/homing-healthd

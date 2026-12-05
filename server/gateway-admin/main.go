@@ -30,6 +30,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,7 +80,39 @@ var (
 	proxyStatusPath = proxyDir + "/status.json"
 	// 单容器模式：隧道监听端口由管理台写入，stun runner 读取后决定 -target
 	corePortPath = dataDir + "/core-port"
+	// 1.3.0 自愈：统一健康/心跳目录（healthd、plumber、proxy-runner 都写这里）
+	healthDir       = dataDir + "/health"
+	adminEventsPath = healthDir + "/admin-events.json"
+	plumbHealthPath = healthDir + "/plumb.json"
+	proxyHealthPath = healthDir + "/proxy.json"
+	// 本机 mihomo 的 external-controller 与密钥（远程代理模式下由管理台生成并探测上游）
+	proxyAPISecretPath = proxyDir + "/api-secret"
+	// healthd 状态接口（自愈控制器，1.3.0 新增组件）
+	healthdBase = getenv("HEALTHD_STATUS", "http://127.0.0.1:51825")
+	// mihomo external-controller 地址：固定监听本机回环，只允许管理台/runner 访问
+	mihomoAPIBase = getenv("MIHOMO_API", "http://127.0.0.1:19090")
 )
+
+// version 是管理台（以及各组件）统一的版本号，与镜像 1.3.0 对齐。
+const version = "1.3.0"
+
+// 自愈节奏与各类超时。
+const (
+	dockerTimeout          = 10 * time.Second // 所有 docker CLI 调用超时
+	selfhealInterval       = 15 * time.Second // 自愈对账循环间隔（单 goroutine）
+	heartbeatFreshPlumb    = 45 * time.Second // plumber 心跳新鲜窗口（写 /data/health/plumb.json）
+	heartbeatFreshProxy    = 20 * time.Second // proxy runner 心跳新鲜窗口
+	reconcileStaleAfter    = 5 * time.Minute  // 自愈循环超过该时长未运行 → readyz failed
+	announceDnsOkMaxAge    = 15 * time.Minute // 公告板最近成功发布超过该时长 → 主动 reconcile
+	announceReconcileMin   = 60 * time.Second // 两次触发 stun reconcile 的最小间隔
+	stunPunchedEndpointTTL = 120 * time.Second
+	corePortCacheTTL       = 30 * time.Second // corePort 缓存有效期
+	adminEventKeep         = 100              // admin-events.json 环形保留条数
+	adminEventDedupe       = 5 * time.Minute  // 相同事件去重窗口，避免循环刷屏
+)
+
+// processStart 记录进程启动时间：自愈循环尚未跑过时，用启动时长判断 readyz 是否超时。
+var processStart = time.Now()
 
 // systemSettings 是管理台维护的服务端默认值；环境变量仍然优先。
 type systemSettings struct {
@@ -104,16 +139,16 @@ func detectVPNHostDir() string {
 	}
 	host, err := os.Hostname()
 	if err == nil {
-		out, err := exec.Command("docker", "inspect", host, "--format",
-			`{{index .Config.Labels "com.docker.compose.project.working_dir"}}`).Output()
+		out, err := dockerOutput("inspect", host, "--format",
+			`{{index .Config.Labels "com.docker.compose.project.working_dir"}}`)
 		if err == nil {
 			if s := strings.TrimSpace(string(out)); s != "" {
 				return s
 			}
 		}
 		// 回退：从容器挂载里找 /vpn 的宿主机来源
-		out, err = exec.Command("docker", "inspect", host, "--format",
-			`{{range .Mounts}}{{.Destination}}={{.Source}} {{end}}`).Output()
+		out, err = dockerOutput("inspect", host, "--format",
+			`{{range .Mounts}}{{.Destination}}={{.Source}} {{end}}`)
 		if err == nil {
 			for _, f := range strings.Fields(string(out)) {
 				if strings.HasPrefix(f, "/vpn=") {
@@ -127,6 +162,20 @@ func detectVPNHostDir() string {
 	return ""
 }
 
+// dockerOutput 执行 docker CLI（10s 超时），返回 stdout。
+func dockerOutput(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dockerTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "docker", args...).Output()
+}
+
+// dockerCombinedOutput 执行 docker CLI（10s 超时），返回 stdout+stderr。
+func dockerCombinedOutput(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dockerTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+}
+
 // composeArgs 返回容器内可用的 docker compose 命令；compose 文件通过 /vpn 挂载，
 // 数据目录则把宿主机绝对路径传给 daemon（容器内相对路径不能直接用）。
 func composeArgs(args ...string) ([]string, string, []string) {
@@ -135,9 +184,48 @@ func composeArgs(args ...string) ([]string, string, []string) {
 	if hostDir == "" {
 		hostDir = dir
 	}
-	cmdArgs := append([]string{"compose", "--project-directory", dir, "-f", dir + "/docker-compose.yml"}, args...)
+	cmdArgs := append([]string{
+		"compose", "--project-name", composeProjectName(),
+		"--project-directory", dir, "-f", dir + "/docker-compose.yml",
+	}, args...)
 	env := append(os.Environ(), "HOMING_DATA_DIR="+hostDir+"/data")
 	return cmdArgs, dir, env
+}
+
+var (
+	composeProjectMu     sync.Mutex
+	composeProjectCached string
+)
+
+// composeProjectName 探测 compose 项目名：优先读现有容器的 compose 标签。
+// 容器内用 /vpn 作为 --project-directory 时默认项目名会变成 "vpn"，与宿主机实际项目名不一致，
+// 会导致 compose 认为容器不存在；探测失败时回退 "homing"。
+func composeProjectName() string {
+	composeProjectMu.Lock()
+	defer composeProjectMu.Unlock()
+	if composeProjectCached != "" {
+		return composeProjectCached
+	}
+	targets := []string{"homing-core"}
+	if host, err := os.Hostname(); err == nil && host != "" {
+		targets = append(targets, host)
+	}
+	name := ""
+	for _, target := range targets {
+		out, err := dockerOutput("inspect", target, "--format", `{{index .Config.Labels "com.docker.compose.project"}}`)
+		if err != nil {
+			continue
+		}
+		if s := strings.TrimSpace(string(out)); s != "" {
+			name = s
+			break
+		}
+	}
+	if name == "" {
+		name = "homing"
+	}
+	composeProjectCached = name
+	return name
 }
 
 func runCompose(args ...string) (string, error) {
@@ -152,7 +240,9 @@ func runCompose(args ...string) (string, error) {
 		args = append([]string{"up", "--no-build"}, args[1:]...)
 	}
 	cmdArgs, dir, env := composeArgs(args...)
-	cmd := exec.Command("docker", cmdArgs...)
+	ctx, cancel := context.WithTimeout(context.Background(), dockerTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", cmdArgs...)
 	cmd.Dir = dir
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
@@ -164,6 +254,411 @@ func getenv(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// ---------- 1.3.0 通用：原子写 / JSON / 时间与新鲜度 ----------
+
+// writeFileAtomic 原子写文件：同目录临时文件写入 + fsync，再 rename 覆盖目标文件。
+// 目录不存在会自动创建；rename 在同一文件系统内原子完成，读方不会看到写了一半的内容。
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) error {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// readJSONFileMap 读取 JSON 对象文件；文件不存在时返回空 map 而不是错误（便于创建默认配置）。
+func readJSONFileMap(path string) (map[string]interface{}, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]interface{}{}, nil
+		}
+		return nil, err
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		m = map[string]interface{}{}
+	}
+	return m, nil
+}
+
+// jsonMap 安全地把 interface{} 断言成 JSON 对象。
+func jsonMap(v interface{}) map[string]interface{} {
+	m, _ := v.(map[string]interface{})
+	return m
+}
+
+// parseRFC3339Loose 宽松解析时间字符串（兼容各组件历史上写过的几种格式）。
+func parseRFC3339Loose(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05", "2006-01-02T15:04:05",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// ageSecondsSince 返回 t 距 now 的秒数；零值返回 -1（"从未"）。
+func ageSecondsSince(t time.Time, now time.Time) int {
+	if t.IsZero() {
+		return -1
+	}
+	age := int(now.Sub(t).Seconds())
+	if age < 0 {
+		age = 0
+	}
+	return age
+}
+
+// freshWithin 判断秒数年龄是否在 ttl 内（-1 表示无有效时间，视为不新鲜）。
+func freshWithin(ageSeconds int, ttl time.Duration) bool {
+	return ageSeconds >= 0 && time.Duration(ageSeconds)*time.Second <= ttl
+}
+
+// fileHeartbeatAge 返回心跳文件内容时间（updatedAt/heartbeatAt，按 keys 顺序）距今秒数；
+// 内容里没有时间时退回文件 mtime。ok=false 表示文件不存在也无法取时间。
+func fileHeartbeatAge(path string, keys ...string) (int, bool) {
+	if m, err := readJSONFileMap(path); err == nil {
+		for _, k := range keys {
+			if t, ok := parseRFC3339Loose(str(m[k])); ok {
+				return ageSecondsSince(t, time.Now()), true
+			}
+		}
+	}
+	if fi, err := os.Stat(path); err == nil {
+		return ageSecondsSince(fi.ModTime(), time.Now()), true
+	}
+	return -1, false
+}
+
+// heartbeatInfo 是某个组件心跳文件的摘要（egress/health 页面与自愈循环共用）。
+type heartbeatInfo struct {
+	Exists        bool   `json:"exists"`
+	OK            bool   `json:"ok"`
+	Enabled       bool   `json:"enabled"`
+	Running       bool   `json:"running,omitempty"`
+	AgeSeconds    int    `json:"ageSeconds"`
+	Fresh         bool   `json:"fresh"`
+	TunSrc        string `json:"tunSrc,omitempty"`
+	TunReady      bool   `json:"tunReady,omitempty"`
+	APIOk         bool   `json:"apiOk,omitempty"`
+	LastError     string `json:"lastError,omitempty"`
+	RestartCount  int    `json:"restartCount,omitempty"`
+	ComponentName string `json:"component,omitempty"`
+}
+
+// readHeartbeatFile 读取 /data/health/*.json 心跳并按 ttl 判定新鲜度。
+func readHeartbeatFile(path string, ttl time.Duration, now time.Time) heartbeatInfo {
+	m, err := readJSONFileMap(path)
+	if err != nil || len(m) == 0 {
+		return heartbeatInfo{AgeSeconds: -1}
+	}
+	fresh, age := heartbeatFreshness(path, m, now, ttl)
+	return heartbeatInfo{
+		Exists:        true,
+		OK:            boolv(m["ok"]),
+		Enabled:       boolv(m["enabled"]),
+		Running:       boolv(m["running"]),
+		AgeSeconds:    age,
+		Fresh:         fresh,
+		TunSrc:        str(m["tunSrc"]),
+		TunReady:      boolv(m["tunReady"]),
+		APIOk:         boolv(m["apiOk"]),
+		LastError:     str(m["lastError"]),
+		RestartCount:  int(int64v(m["restartCount"])),
+		ComponentName: str(m["component"]),
+	}
+}
+
+// heartbeatFreshness 用 JSON map 里的更新时间判断心跳新鲜度，缺失时退回文件 mtime。
+func heartbeatFreshness(path string, m map[string]interface{}, now time.Time, ttl time.Duration) (bool, int) {
+	var ts time.Time
+	for _, k := range []string{"updatedAt", "heartbeatAt"} {
+		if t, ok := parseRFC3339Loose(str(m[k])); ok {
+			ts = t
+			break
+		}
+	}
+	if ts.IsZero() {
+		if fi, err := os.Stat(path); err == nil {
+			ts = fi.ModTime()
+		}
+	}
+	if ts.IsZero() {
+		return false, -1
+	}
+	age := ageSecondsSince(ts, now)
+	return freshWithin(age, ttl), age
+}
+
+// ---------- 1.3.0 自愈：管理台动作事件（/data/health/admin-events.json，环形 100） ----------
+
+type adminEvent struct {
+	At        string `json:"at"`
+	Component string `json:"component"`
+	Action    string `json:"action"`
+	Reason    string `json:"reason,omitempty"`
+	OK        bool   `json:"ok"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+var (
+	adminEventsMu sync.Mutex
+	adminEvents   []adminEvent
+)
+
+// loadAdminEvents 启动时载入历史自愈事件，保证重启后事件不丢、环形继续滚动。
+func loadAdminEvents() {
+	b, err := os.ReadFile(adminEventsPath)
+	if err != nil {
+		return
+	}
+	var v struct {
+		Events []adminEvent `json:"events"`
+	}
+	if json.Unmarshal(b, &v) != nil {
+		return
+	}
+	adminEventsMu.Lock()
+	defer adminEventsMu.Unlock()
+	if len(v.Events) > adminEventKeep {
+		v.Events = v.Events[len(v.Events)-adminEventKeep:]
+	}
+	adminEvents = v.Events
+}
+
+// addAdminEvent 记录一条自愈动作事件：相同 component/action/reason 在去重窗口内只记一次，
+// 然后原子写回 admin-events.json（环形保留最近 100 条）。
+func addAdminEvent(component, action, reason string, ok bool, detail string) {
+	ev := adminEvent{
+		At: time.Now().Format(time.RFC3339), Component: component,
+		Action: action, Reason: reason, OK: ok, Detail: detail,
+	}
+	adminEventsMu.Lock()
+	defer adminEventsMu.Unlock()
+	for i := len(adminEvents) - 1; i >= 0; i-- {
+		prev := adminEvents[i]
+		if prev.Component != ev.Component || prev.Action != ev.Action || prev.Reason != ev.Reason {
+			continue
+		}
+		if t, valid := parseRFC3339Loose(prev.At); valid && time.Since(t) < adminEventDedupe {
+			return
+		}
+		break
+	}
+	adminEvents = append(adminEvents, ev)
+	if len(adminEvents) > adminEventKeep {
+		adminEvents = adminEvents[len(adminEvents)-adminEventKeep:]
+	}
+	snapshot := make([]adminEvent, len(adminEvents))
+	copy(snapshot, adminEvents)
+	b, err := json.MarshalIndent(map[string]interface{}{"events": snapshot}, "", "  ")
+	if err != nil {
+		log.Printf("序列化管理台自愈事件失败: %v", err)
+		return
+	}
+	if err := writeFileAtomic(adminEventsPath, b, 0o600); err != nil {
+		log.Printf("写管理台自愈事件失败: %v", err)
+	}
+}
+
+// recentAdminEvents 返回最近 n 条自愈事件（n<=0 或超出时返回全部）。
+func recentAdminEvents(n int) []adminEvent {
+	adminEventsMu.Lock()
+	defer adminEventsMu.Unlock()
+	if n <= 0 || n > len(adminEvents) {
+		n = len(adminEvents)
+	}
+	out := make([]adminEvent, n)
+	copy(out, adminEvents[len(adminEvents)-n:])
+	return out
+}
+
+// configWriteMu 串行化所有"读旧配置 → 写新配置 → 失败回滚"的配置事务，
+// 避免 UI 并发保存时写坏 settings/egress/stun 等文件。
+var configWriteMu sync.Mutex
+
+// ---------- 1.3.0 配置事务：文件快照与回滚 ----------
+
+type fileSnapshot struct {
+	Path   string
+	Data   []byte
+	Exists bool
+	Perm   os.FileMode
+}
+
+// snapshotFiles 在写配置前记录旧文件内容，失败时用于回滚。
+func snapshotFiles(paths ...string) []fileSnapshot {
+	snaps := make([]fileSnapshot, 0, len(paths))
+	for _, p := range paths {
+		snap := fileSnapshot{Path: p, Perm: 0o600}
+		if fi, err := os.Stat(p); err == nil {
+			snap.Perm = fi.Mode().Perm()
+		}
+		if b, err := os.ReadFile(p); err == nil {
+			snap.Data = b
+			snap.Exists = true
+		}
+		snaps = append(snaps, snap)
+	}
+	return snaps
+}
+
+// restoreFileSnapshots 把文件恢复到快照状态（原来存在则原子写回，原来不存在则删除）。
+func restoreFileSnapshots(snaps []fileSnapshot) error {
+	var errs []string
+	for _, s := range snaps {
+		if s.Exists {
+			if err := writeFileAtomic(s.Path, s.Data, s.Perm); err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(s.Path), err))
+			}
+		} else if err := os.Remove(s.Path); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(s.Path), err))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "；"))
+	}
+	return nil
+}
+
+// ---------- 1.3.0 STUN 配置：合并写（保留 target 等未知字段） ----------
+
+// stunConfigFormKeys 是管理台「STUN 运行配置」表单负责的字段；其它字段写回时原样保留。
+var stunConfigFormKeys = []string{"stunServers", "notifyURL", "dns", "v6", "cfToken", "cfZone", "cfRecord"}
+
+func readStunConfigMap() (map[string]interface{}, error) {
+	return readJSONFileMap(stunCfgPath)
+}
+
+// mergeStunConfig 把表单提交的已知字段合并进旧配置，保留 target 等表单不管的字段。
+func mergeStunConfig(old, patch map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(old)+len(patch))
+	for k, v := range old {
+		out[k] = v
+	}
+	for _, k := range stunConfigFormKeys {
+		if v, ok := patch[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// mergeStunTarget 只改 target 字段（其余字段保留）；返回期望值、旧值、是否变化。
+func mergeStunTarget(cfg map[string]interface{}, port int) (map[string]interface{}, string, bool) {
+	want := fmt.Sprintf("127.0.0.1:%d", port)
+	out := make(map[string]interface{}, len(cfg)+1)
+	for k, v := range cfg {
+		out[k] = v
+	}
+	cur, _ := cfg["target"].(string)
+	out["target"] = want
+	return out, want, strings.TrimSpace(cur) != want
+}
+
+// syncStunTarget 把 /data/stun/config.json 的 target 对齐到当前 core 端口（内容不变不写）。
+func syncStunTarget(port int) (bool, error) {
+	cfg, err := readStunConfigMap()
+	if err != nil {
+		return false, fmt.Errorf("读取 STUN 配置失败: %w", err)
+	}
+	next, _, changed := mergeStunTarget(cfg, port)
+	if !changed {
+		return false, nil
+	}
+	if err := writeStunConfigMap(next); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func writeStunConfigMap(cfg map[string]interface{}) error {
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(stunCfgPath, b, 0o600)
+}
+
+// restoreStunTarget 在端口编排失败时把 stun target 回滚到旧值。
+func restoreStunTarget(target string) error {
+	cfg, err := readStunConfigMap()
+	if err != nil {
+		return err
+	}
+	if cur, _ := cfg["target"].(string); cur == target {
+		return nil
+	}
+	cfg["target"] = target
+	return writeStunConfigMap(cfg)
+}
+
+// ---------- 1.3.0 core 端口缓存（自愈循环每轮刷新，供 corePort() 优先使用） ----------
+
+var (
+	corePortMu      sync.Mutex
+	corePortCached  int
+	corePortCacheAt time.Time
+)
+
+func setCorePortCache(port int) {
+	if port <= 0 {
+		return
+	}
+	corePortMu.Lock()
+	corePortCached = port
+	corePortCacheAt = time.Now()
+	corePortMu.Unlock()
+}
+
+// cachedCorePort 返回 30 秒内自愈循环缓存的 core 端口。
+func cachedCorePort() (int, bool) {
+	corePortMu.Lock()
+	defer corePortMu.Unlock()
+	if corePortCached > 0 && time.Since(corePortCacheAt) < corePortCacheTTL {
+		return corePortCached, true
+	}
+	return 0, false
 }
 
 // ---------- 系统默认值（自动探测 + 管理台可改，环境变量优先） ----------
@@ -184,12 +679,7 @@ func loadSystemSettings() {
 func saveSystemSettings(s systemSettings) error {
 	s.UpdatedAt = time.Now().Unix()
 	b, _ := json.MarshalIndent(s, "", "  ")
-	_ = os.MkdirAll(dataDir, 0o755)
-	tmp := settingsPath + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, settingsPath); err != nil {
+	if err := writeFileAtomic(settingsPath, b, 0o600); err != nil {
 		return err
 	}
 	sysMu.Lock()
@@ -480,25 +970,54 @@ func verifyPassword(pw, stored string) bool {
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
+// saveAccountLocked 原子保存账户，并保留上一份可用配置为 admin.json.bak。
 func saveAccountLocked() {
 	if acct == nil {
 		return
 	}
 	acct.UpdatedAt = time.Now()
-	_ = os.MkdirAll(dataDir, 0o755)
 	b, _ := json.MarshalIndent(acct, "", "  ")
-	_ = os.WriteFile(acctPath, b, 0o600)
+	// 写新文件前先备份旧文件；旧文件损坏时也会被覆盖，但 .corrupt 里已有坏文件快照。
+	if old, err := os.ReadFile(acctPath); err == nil && len(old) > 0 {
+		if err := writeFileAtomic(acctPath+".bak", old, 0o600); err != nil {
+			log.Printf("备份账户文件失败: %v", err)
+		}
+	}
+	if err := writeFileAtomic(acctPath, b, 0o600); err != nil {
+		log.Printf("保存账户文件失败: %v", err)
+		addAdminEvent("admin", "account", "保存账户文件失败", false, err.Error())
+	}
 }
 
+// loadAccount 读取账户；文件损坏时优先用 admin.json.bak 恢复，仍不行才根据
+// ADMIN_PASSWORD 重建（坏文件备份为 admin.json.corrupt，不再静默覆盖可用账户）。
 func loadAccount() {
 	accMu.Lock()
 	defer accMu.Unlock()
-	if b, err := os.ReadFile(acctPath); err == nil {
+	badData, badErr := os.ReadFile(acctPath)
+	if badErr == nil {
 		var a account
-		if json.Unmarshal(b, &a) == nil && a.PasswordHash != "" {
+		if json.Unmarshal(badData, &a) == nil && a.PasswordHash != "" {
 			acct = &a
 			return
 		}
+		log.Printf("账户文件解析失败，尝试用备份恢复: %s", acctPath)
+		_ = writeFileAtomic(acctPath+".corrupt", badData, 0o600)
+		addAdminEvent("admin", "account", "账户文件损坏", false, "已备份为 admin.json.corrupt")
+		if bak, err := os.ReadFile(acctPath + ".bak"); err == nil {
+			var a account
+			if json.Unmarshal(bak, &a) == nil && a.PasswordHash != "" {
+				acct = &a
+				if err := writeFileAtomic(acctPath, bak, 0o600); err != nil {
+					log.Printf("从备份恢复账户文件失败: %v", err)
+				}
+				log.Printf("已从 admin.json.bak 恢复管理员账户（user=%s）", a.Username)
+				addAdminEvent("admin", "account", "已从备份恢复账户", true, "")
+				return
+			}
+		}
+	} else if !os.IsNotExist(badErr) {
+		log.Printf("读取账户文件失败: %v", badErr)
 	}
 	acct = &account{
 		Username:     getenv("ADMIN_USERNAME", "admin"),
@@ -632,12 +1151,16 @@ var (
 )
 
 func wgLogin() error {
+	return wgLoginWith(httpClient)
+}
+
+func wgLoginWith(client *http.Client) error {
 	wgMu.Lock()
 	defer wgMu.Unlock()
 	body := fmt.Sprintf(`{"username":%q,"password":%q,"remember":true}`, coreUser, corePass)
 	req, _ := http.NewRequest("POST", coreBase+"/api/auth/password", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -658,11 +1181,16 @@ func wgLogin() error {
 }
 
 func coreDo(method, path string, body []byte) (int, []byte, error) {
+	return coreDoWith(httpClient, method, path, body)
+}
+
+// coreDoWith 用指定 HTTP client 调隧道核心 API（自愈循环用 3s 超时的专用 client）。
+func coreDoWith(client *http.Client, method, path string, body []byte) (int, []byte, error) {
 	wgMu.Lock()
 	ck := coreCookie
 	wgMu.Unlock()
 	if ck == "" {
-		if err := wgLogin(); err != nil {
+		if err := wgLoginWith(client); err != nil {
 			return 0, nil, err
 		}
 		wgMu.Lock()
@@ -674,7 +1202,7 @@ func coreDo(method, path string, body []byte) (int, []byte, error) {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -684,17 +1212,29 @@ func coreDo(method, path string, body []byte) (int, []byte, error) {
 		wgMu.Lock()
 		coreCookie = ""
 		wgMu.Unlock()
-		if err := wgLogin(); err != nil {
+		if err := wgLoginWith(client); err != nil {
 			return resp.StatusCode, b, err
 		}
-		return coreDo(method, path, body)
+		return coreDoWith(client, method, path, body)
 	}
 	return resp.StatusCode, b, nil
 }
 
 // ---------- STUN 状态 ----------
+var (
+	// 自愈循环/readyz 用短超时 client，避免核心/STUN 卡住时把对账循环拖死。
+	selfhealHTTPClient  = &http.Client{Timeout: 3 * time.Second}
+	healthdHTTPClient   = &http.Client{Timeout: 2 * time.Second}
+	stunReconcileClient = &http.Client{Timeout: 5 * time.Second}
+	mihomoHTTPClient    = &http.Client{Timeout: 8 * time.Second}
+)
+
 func fetchStunStatus() (map[string]interface{}, error) {
-	resp, err := httpClient.Get(stunBase + "/status")
+	return fetchStunStatusWith(httpClient)
+}
+
+func fetchStunStatusWith(client *http.Client) (map[string]interface{}, error) {
+	resp, err := client.Get(stunBase + "/status")
 	if err != nil {
 		return nil, err
 	}
@@ -704,6 +1244,71 @@ func fetchStunStatus() (map[string]interface{}, error) {
 		return nil, err
 	}
 	return m, nil
+}
+
+// stunLastOkAge 返回 STUN 最近一次成功打洞距今秒数（-1 = 从未成功）。
+func stunLastOkAge(st map[string]interface{}, now time.Time) int {
+	if st == nil {
+		return -1
+	}
+	t, ok := parseRFC3339Loose(str(st["lastStunOk"]))
+	if !ok {
+		return -1
+	}
+	return ageSecondsSince(t, now)
+}
+
+// stunPunchedEndpoints 返回 120 秒内仍有效的 STUN 打洞端点（v4 + v6）。
+// 超过 TTL 的"上次映射"已不可信，不能再写进客户端候选列表。
+func stunPunchedEndpoints(st map[string]interface{}, now time.Time) []string {
+	if st == nil || !freshWithin(stunLastOkAge(st, now), stunPunchedEndpointTTL) {
+		return nil
+	}
+	var out []string
+	if cur := jsonMap(st["current"]); cur != nil {
+		if addr := str(cur["address"]); addr != "" {
+			out = append(out, addr)
+		}
+	}
+	if v6 := str(st["v6Endpoint"]); v6 != "" {
+		out = append(out, v6)
+	}
+	return out
+}
+
+// stunHealthInfo 生成概览页 stunHealth：端点年龄、最近打洞年龄与是否健康。
+// 只作为状态展示，endpointFile 仅作参考（1.3.0 起以 STUN 自身状态为准）。
+func stunHealthInfo(st map[string]interface{}, fetchErr error, now time.Time) map[string]interface{} {
+	out := map[string]interface{}{
+		"endpointAgeSeconds":   -1,
+		"lastStunOkAgeSeconds": -1,
+		"healthy":              false,
+		"error":                "",
+	}
+	if fetchErr != nil {
+		out["error"] = fetchErr.Error()
+		return out
+	}
+	if st == nil {
+		out["error"] = "STUN 状态不可达"
+		return out
+	}
+	if cur := jsonMap(st["current"]); cur != nil {
+		if t, ok := parseRFC3339Loose(str(cur["updated_at"])); ok {
+			out["endpointAgeSeconds"] = ageSecondsSince(t, now)
+		}
+		out["endpoint"] = str(cur["address"])
+	}
+	lastOkAge := stunLastOkAge(st, now)
+	out["lastStunOkAgeSeconds"] = lastOkAge
+	healthy := str(out["endpoint"]) != "" && freshWithin(lastOkAge, stunPunchedEndpointTTL)
+	out["healthy"] = healthy
+	if !healthy {
+		if msg := str(st["lastDnsErr"]); msg != "" {
+			out["error"] = "公告板发布失败：" + msg
+		}
+	}
+	return out
 }
 
 func readEndpointFile() (map[string]interface{}, error) {
@@ -731,6 +1336,693 @@ func currentPunched() (string, string, int) {
 	portF, _ := cur["port"].(float64)
 	addr, _ := cur["address"].(string)
 	return ip, addr, int(portF)
+}
+
+// ---------- 1.3.0 自愈对账循环（15s，单 goroutine） ----------
+
+// readyCheckSnapshot 是核心/STUN readyz 的一次探测结果。
+type readyCheckSnapshot struct {
+	OK     bool
+	Status string
+	Detail string
+	At     time.Time
+}
+
+// announceSnapshot 是 STUN 公告板（DNS 发布）状态，供 readyz 与 reconcile 触发判断使用。
+type announceSnapshot struct {
+	DNSEnabled        bool
+	Endpoint          string
+	LastDNSOK         string
+	LastDNSErr        string
+	LastTriggerAt     time.Time
+	LastTriggerOK     bool
+	LastTriggerDetail string
+}
+
+// proxyUpstreamStatus 是 mihomo 上游代理延迟探测结果（remote 模式）。
+type proxyUpstreamStatus struct {
+	OK      bool   `json:"ok"`
+	DelayMs int64  `json:"delayMs"`
+	Error   string `json:"error,omitempty"`
+	At      string `json:"at,omitempty"`
+}
+
+type selfhealState struct {
+	mu         sync.Mutex
+	lastRun    time.Time
+	runs       int64
+	lastError  string
+	coreReady  readyCheckSnapshot
+	stunReady  readyCheckSnapshot
+	announce   announceSnapshot
+	plumb      heartbeatInfo
+	proxy      heartbeatInfo
+	upstream   proxyUpstreamStatus
+	upstreamAt time.Time
+}
+
+var sh selfhealState
+
+// selfhealSnapshot 一次性取走自愈状态，避免读取方持锁做 IO。
+type selfhealSnapshot struct {
+	LastRun    time.Time
+	Runs       int64
+	CoreReady  readyCheckSnapshot
+	StunReady  readyCheckSnapshot
+	Announce   announceSnapshot
+	Plumb      heartbeatInfo
+	Proxy      heartbeatInfo
+	Upstream   proxyUpstreamStatus
+	UpstreamAt time.Time
+}
+
+func (s *selfhealState) snapshot() selfhealSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return selfhealSnapshot{
+		LastRun: s.lastRun, Runs: s.runs, CoreReady: s.coreReady, StunReady: s.stunReady,
+		Announce: s.announce, Plumb: s.plumb, Proxy: s.proxy,
+		Upstream: s.upstream, UpstreamAt: s.upstreamAt,
+	}
+}
+
+// httpGetJSON 发起 GET 并解析 JSON 对象；非 JSON 响应时返回原始 body 供上层报错。
+func httpGetJSON(client *http.Client, rawURL string, headers map[string]string) (int, map[string]interface{}, []byte, error) {
+	req, err := http.NewRequest("GET", rawURL, nil)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	var m map[string]interface{}
+	if len(b) > 0 {
+		_ = json.Unmarshal(b, &m)
+	}
+	return resp.StatusCode, m, b, nil
+}
+
+// probeCoreReadiness 按 1.3.0 契约探测 core /readyz；老版本没有 /readyz 时回退接口探测。
+func probeCoreReadiness() readyCheckSnapshot {
+	now := time.Now()
+	code, m, _, err := httpGetJSON(selfhealHTTPClient, coreBase+"/readyz", nil)
+	if err == nil && (code == 200 || code == 503) {
+		if status := str(m["status"]); status != "" {
+			return readyCheckSnapshot{OK: status != "failed", Status: status, Detail: str(m["component"]), At: now}
+		}
+	}
+	if c, _, err := coreDoWith(selfhealHTTPClient, "GET", "/api/admin/interface", nil); err == nil && c == 200 {
+		return readyCheckSnapshot{OK: true, Status: "ok", Detail: "core /readyz 不可用（回退接口探测）", At: now}
+	}
+	detail := "隧道核心不可达"
+	if err != nil {
+		detail = "隧道核心不可达：" + err.Error()
+	}
+	return readyCheckSnapshot{OK: false, Status: "failed", Detail: detail, At: now}
+}
+
+// stunCheckDetail 汇总 stun readyz.checks 里未通过的检查项。
+func stunCheckDetail(m map[string]interface{}) string {
+	checks := jsonMap(m["checks"])
+	if checks == nil {
+		return ""
+	}
+	var parts []string
+	for _, name := range []string{"socket", "stun", "endpoint", "publish"} {
+		c := jsonMap(checks[name])
+		if c == nil {
+			continue
+		}
+		if okVal, has := c["ok"].(bool); has && !okVal {
+			d := str(c["detail"])
+			if d == "" {
+				d = "检查未通过"
+			}
+			parts = append(parts, name+"："+d)
+		}
+	}
+	return strings.Join(parts, "；")
+}
+
+// probeStunReadiness 按 1.3.0 契约探测 stun /readyz；老版本回退 /status 可达性。
+func probeStunReadiness() readyCheckSnapshot {
+	now := time.Now()
+	code, m, _, err := httpGetJSON(selfhealHTTPClient, stunBase+"/readyz", nil)
+	if err == nil && (code == 200 || code == 503) {
+		if status := str(m["status"]); status != "" {
+			return readyCheckSnapshot{OK: status != "failed", Status: status, Detail: stunCheckDetail(m), At: now}
+		}
+	}
+	if _, err := fetchStunStatusWith(selfhealHTTPClient); err == nil {
+		return readyCheckSnapshot{OK: true, Status: "ok", Detail: "stun /readyz 不可用（回退状态接口）", At: now}
+	}
+	detail := "STUN 不可达"
+	if err != nil {
+		detail = "STUN 不可达：" + err.Error()
+	}
+	return readyCheckSnapshot{OK: false, Status: "failed", Detail: detail, At: now}
+}
+
+// discoverCorePort 读取隧道核心当前监听端口（自愈循环每轮执行）。
+func discoverCorePort() (int, error) {
+	code, b, err := coreDoWith(selfhealHTTPClient, "GET", "/api/admin/interface", nil)
+	if err != nil {
+		return 0, err
+	}
+	if code != 200 {
+		return 0, fmt.Errorf("读取接口返回 HTTP %d: %s", code, truncateMsg(string(b)))
+	}
+	var iface map[string]interface{}
+	if err := json.Unmarshal(b, &iface); err != nil {
+		return 0, err
+	}
+	port := int(int64v(iface["listenPort"]))
+	if port == 0 {
+		port = int(int64v(iface["port"]))
+	}
+	if port <= 0 {
+		return 0, fmt.Errorf("接口未返回监听端口")
+	}
+	return port, nil
+}
+
+// postStunReconcile 触发 STUN 立即对账一次（发布协调器）。
+func postStunReconcile() (bool, string) {
+	req, err := http.NewRequest("POST", stunBase+"/reconcile", nil)
+	if err != nil {
+		return false, err.Error()
+	}
+	resp, err := stunReconcileClient.Do(req)
+	if err != nil {
+		return false, err.Error()
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if resp.StatusCode >= 300 {
+		return false, fmt.Sprintf("HTTP %d %s", resp.StatusCode, truncateMsg(string(b)))
+	}
+	return true, truncateMsg(string(b))
+}
+
+// maybeTriggerStunReconcile 检查公告板状态，必要时 POST /reconcile。
+// 触发条件：DNS 已启用且存在端点，且（最近发布失败 / 超过 15 分钟未成功 / 端点文件与当前端点不一致）。
+func maybeTriggerStunReconcile(st map[string]interface{}, now time.Time) {
+	snap := sh.snapshot()
+	ann := snap.Announce
+	if !ann.DNSEnabled || ann.Endpoint == "" {
+		return
+	}
+	if !ann.LastTriggerAt.IsZero() && now.Sub(ann.LastTriggerAt) < announceReconcileMin {
+		return
+	}
+	reason := ""
+	lastOkAge := -1
+	if t, ok := parseRFC3339Loose(ann.LastDNSOK); ok {
+		lastOkAge = ageSecondsSince(t, now)
+	}
+	switch {
+	case ann.LastDNSErr != "":
+		reason = "公告板最近发布失败：" + ann.LastDNSErr
+	case lastOkAge < 0:
+		reason = "公告板尚未成功发布过端点"
+	case time.Duration(lastOkAge)*time.Second > announceDnsOkMaxAge:
+		reason = fmt.Sprintf("公告板最近成功发布已超过 %d 分钟", int(announceDnsOkMaxAge/time.Minute))
+	}
+	if reason == "" {
+		if ep, err := readEndpointFile(); err == nil {
+			fileV4 := strings.TrimSpace(str(ep["v4"]))
+			if fileV4 != "" && fileV4 != ann.Endpoint {
+				reason = fmt.Sprintf("端点文件 %s 与 STUN 当前端点 %s 不一致", fileV4, ann.Endpoint)
+			}
+		}
+	}
+	if reason == "" {
+		return
+	}
+	ok, detail := postStunReconcile()
+	sh.mu.Lock()
+	sh.announce.LastTriggerAt = now
+	sh.announce.LastTriggerOK = ok
+	sh.announce.LastTriggerDetail = detail
+	sh.mu.Unlock()
+	addAdminEvent("stun", "reconcile", reason, ok, detail)
+}
+
+// probeMihomoUpstream 经 mihomo external-controller 探测远端上游延迟（remote 模式）。
+func probeMihomoUpstream() proxyUpstreamStatus {
+	out := proxyUpstreamStatus{At: time.Now().Format(time.RFC3339)}
+	headers := map[string]string{}
+	if secret := readProxyAPISecret(); secret != "" {
+		headers["Authorization"] = "Bearer " + secret
+	}
+	rawURL := mihomoAPIBase + "/proxies/remote/delay?url=" + url.QueryEscape("https://www.baidu.com") + "&timeout=5000"
+	code, m, body, err := httpGetJSON(mihomoHTTPClient, rawURL, headers)
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	if code != 200 {
+		msg := str(m["message"])
+		if msg == "" {
+			msg = truncateMsg(strings.TrimSpace(string(body)))
+		}
+		out.Error = fmt.Sprintf("HTTP %d: %s", code, msg)
+		return out
+	}
+	if v, has := m["delay"]; has {
+		out.DelayMs = int64v(v)
+		out.OK = out.DelayMs >= 0
+		return out
+	}
+	out.Error = "mihomo 未返回延迟"
+	return out
+}
+
+// selfhealLoop 是管理台自愈对账循环：单 goroutine 串行执行，避免并发写配置。
+func selfhealLoop() {
+	ticker := time.NewTicker(selfhealInterval)
+	defer ticker.Stop()
+	selfhealTick()
+	for range ticker.C {
+		selfhealTick()
+	}
+}
+
+// selfhealTick 执行一轮对账：core 端口、stun target、公告板、心跳新鲜度、上游探测。
+func selfhealTick() {
+	now := time.Now()
+	sh.mu.Lock()
+	sh.lastRun = now
+	sh.runs++
+	sh.mu.Unlock()
+
+	// 1) core 端口缓存 + stun target 合并写
+	if port, err := discoverCorePort(); err != nil {
+		addAdminEvent("core", "probe", "读取隧道核心接口失败", false, err.Error())
+		sh.mu.Lock()
+		sh.lastError = err.Error()
+		sh.mu.Unlock()
+	} else {
+		setCorePortCache(port)
+		// stun config 只由 admin 写：与 UI 保存/端口编排共用 configWriteMu 串行化。
+		configWriteMu.Lock()
+		changed, syncErr := syncStunTarget(port)
+		configWriteMu.Unlock()
+		if syncErr != nil {
+			addAdminEvent("stun", "sync-target", "同步 STUN 转发目标失败", false, syncErr.Error())
+			sh.mu.Lock()
+			sh.lastError = syncErr.Error()
+			sh.mu.Unlock()
+		} else if changed {
+			addAdminEvent("stun", "sync-target", fmt.Sprintf("STUN 转发目标已对齐 127.0.0.1:%d", port), true, "")
+		}
+	}
+
+	// 2) 核心 / STUN readyz 探测（结果缓存，供 /readyz、/api/health 使用）
+	coreReady := probeCoreReadiness()
+	stunReady := probeStunReadiness()
+
+	// 3) STUN 状态：公告板检查 + 必要时触发 reconcile
+	st, stunErr := fetchStunStatusWith(selfhealHTTPClient)
+
+	// 4) egress / proxy 心跳新鲜度
+	plumbHB := readHeartbeatFile(plumbHealthPath, heartbeatFreshPlumb, now)
+	proxyHB := readHeartbeatFile(proxyHealthPath, heartbeatFreshProxy, now)
+
+	sh.mu.Lock()
+	sh.coreReady = coreReady
+	sh.stunReady = stunReady
+	sh.plumb = plumbHB
+	sh.proxy = proxyHB
+	if st != nil {
+		sh.announce.DNSEnabled = boolv(st["dnsEnabled"])
+		sh.announce.Endpoint = str(jsonMap(st["current"])["address"])
+		sh.announce.LastDNSOK = str(st["lastDnsOk"])
+		sh.announce.LastDNSErr = str(st["lastDnsErr"])
+	}
+	sh.mu.Unlock()
+
+	if stunErr != nil {
+		addAdminEvent("stun", "probe", "STUN 状态接口不可达", false, stunErr.Error())
+	} else {
+		maybeTriggerStunReconcile(st, now)
+	}
+
+	cfg := loadEgressConfig()
+	if cfg.Enabled {
+		if !plumbHB.Fresh {
+			reason := "plumber 心跳过期或缺失"
+			if plumbHB.Exists {
+				reason = fmt.Sprintf("plumber 心跳已 %d 秒未更新", plumbHB.AgeSeconds)
+			}
+			addAdminEvent("plumb", "heartbeat", reason, false, plumbHB.LastError)
+		}
+		if cfg.Mode == "remote" && !proxyHB.Fresh {
+			reason := "proxy 心跳过期或缺失"
+			if proxyHB.Exists {
+				reason = fmt.Sprintf("proxy 心跳已 %d 秒未更新", proxyHB.AgeSeconds)
+			}
+			addAdminEvent("proxy", "heartbeat", reason, false, proxyHB.LastError)
+		}
+	}
+
+	// 5) remote 模式每 60s 探测一次 mihomo 上游
+	if cfg.Enabled && cfg.Mode == "remote" {
+		snap := sh.snapshot()
+		if snap.UpstreamAt.IsZero() || now.Sub(snap.UpstreamAt) >= 60*time.Second {
+			up := probeMihomoUpstream()
+			sh.mu.Lock()
+			sh.upstream = up
+			sh.upstreamAt = now
+			sh.mu.Unlock()
+			if !up.OK {
+				addAdminEvent("proxy", "upstream", "mihomo 上游探测失败", false, up.Error)
+			}
+		}
+	}
+}
+
+// checkDataDirWritable 检查 /data 是否可写（readyz 的 failed 条件之一）。
+func checkDataDirWritable() error {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dataDir, ".readyz-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	_ = f.Close()
+	return os.Remove(name)
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// egressReadiness 用心跳文件判断出口功能健康（不调用 docker，避免 readyz 被 exec 拖慢）。
+func egressReadiness() (ok bool, fresh bool, detail string) {
+	cfg := loadEgressConfig()
+	now := time.Now()
+	if !cfg.Enabled {
+		return true, true, "出口未启用"
+	}
+	hbAge, hbValid := fileHeartbeatAge(egressStatusPath, "heartbeatAt")
+	fresh = hbValid && freshWithin(hbAge, heartbeatFreshPlumb)
+	plumb := readHeartbeatFile(plumbHealthPath, heartbeatFreshPlumb, now)
+	switch {
+	case !hbValid:
+		detail = "出口状态心跳缺失"
+	case !fresh:
+		detail = fmt.Sprintf("出口状态心跳已 %d 秒未更新", hbAge)
+	case !readEgressStatusFile().Applied:
+		detail = "策略路由未应用"
+	case !plumb.Fresh:
+		detail = "plumber 心跳过期或缺失"
+	}
+	if cfg.Mode == "remote" {
+		proxyHB := readHeartbeatFile(proxyHealthPath, heartbeatFreshProxy, now)
+		if !proxyHB.Fresh {
+			detail = "本机代理心跳过期或缺失"
+		}
+	}
+	return detail == "", fresh, detail
+}
+
+// readinessResult 是 admin /readyz 的聚合结果。
+type readinessResult struct {
+	Status        string
+	Checks        map[string]interface{}
+	LastReconcile string
+	Detail        string
+}
+
+// checkSnapshotStatus 把 readyz 探测结果映射成 ok/degraded/failed。
+func checkSnapshotStatus(c readyCheckSnapshot) string {
+	switch {
+	case !c.OK:
+		return "failed"
+	case c.Status == "" || c.Status == "ok":
+		return "ok"
+	case c.Status == "degraded":
+		return "degraded"
+	case c.Status == "failed":
+		return "degraded" // 核心/STUN 自己 failed 只让 admin 降级，不触发重启 admin
+	default:
+		return "ok"
+	}
+}
+
+// adminReadiness 组装 admin /readyz：failed 仅由 /data 不可写或自愈循环超时触发。
+func adminReadiness() readinessResult {
+	now := time.Now()
+	checks := map[string]interface{}{}
+
+	dataErr := checkDataDirWritable()
+	checks["dataDir"] = map[string]interface{}{"ok": dataErr == nil, "detail": errText(dataErr)}
+
+	snap := sh.snapshot()
+	recAge := ageSecondsSince(snap.LastRun, now)
+	recOK := (snap.LastRun.IsZero() && time.Since(processStart) < reconcileStaleAfter) ||
+		(recAge >= 0 && time.Duration(recAge)*time.Second <= reconcileStaleAfter)
+	lastReconcile := ""
+	if !snap.LastRun.IsZero() {
+		lastReconcile = snap.LastRun.Format(time.RFC3339)
+	}
+	checks["reconcile"] = map[string]interface{}{"ok": recOK, "ageSeconds": recAge, "runs": snap.Runs}
+
+	core := snap.CoreReady
+	if core.At.IsZero() || now.Sub(core.At) > 60*time.Second {
+		core = probeCoreReadiness()
+	}
+	checks["core"] = map[string]interface{}{"ok": core.OK, "status": core.Status, "detail": core.Detail}
+
+	stun := snap.StunReady
+	if stun.At.IsZero() || now.Sub(stun.At) > 60*time.Second {
+		stun = probeStunReadiness()
+	}
+	checks["stun"] = map[string]interface{}{"ok": stun.OK, "status": stun.Status, "detail": stun.Detail}
+
+	ann := snap.Announce
+	annOK, annDetail := true, ""
+	switch {
+	case !ann.DNSEnabled:
+		annDetail = "DNS 公告板未启用"
+	case ann.Endpoint == "":
+		annOK, annDetail = false, "还没有打洞端点，无法发布公告板"
+	case ann.LastDNSErr != "":
+		annOK, annDetail = false, "最近发布失败："+ann.LastDNSErr
+	case ann.LastDNSOK == "":
+		annOK, annDetail = false, "尚未成功发布过公告板"
+	}
+	checks["announce"] = map[string]interface{}{"ok": annOK, "enabled": ann.DNSEnabled, "detail": annDetail}
+
+	egOK, egFresh, egDetail := egressReadiness()
+	checks["egress"] = map[string]interface{}{"ok": egOK, "fresh": egFresh, "detail": egDetail}
+
+	status, detail := "ok", ""
+	switch {
+	case dataErr != nil:
+		status, detail = "failed", "数据目录不可写："+dataErr.Error()
+	case !recOK:
+		status, detail = "failed", "自愈对账循环超过 5 分钟未运行"
+	case !core.OK || !stun.OK || !annOK || !egOK:
+		status = "degraded"
+		var parts []string
+		if !core.OK {
+			parts = append(parts, "隧道核心："+core.Detail)
+		}
+		if !stun.OK {
+			parts = append(parts, "STUN："+stun.Detail)
+		}
+		if !annOK {
+			parts = append(parts, "公告板："+annDetail)
+		}
+		if !egOK {
+			parts = append(parts, "出口："+egDetail)
+		}
+		detail = strings.Join(parts, "；")
+	}
+	return readinessResult{Status: status, Checks: checks, LastReconcile: lastReconcile, Detail: detail}
+}
+
+func handleReadyz(w http.ResponseWriter, r *http.Request) {
+	res := adminReadiness()
+	code := 200
+	if res.Status == "failed" {
+		code = 503
+	}
+	writeJSON(w, code, map[string]interface{}{
+		"status":        res.Status,
+		"component":     "admin",
+		"version":       version,
+		"checks":        res.Checks,
+		"lastReconcile": res.LastReconcile,
+		"updatedAt":     time.Now().Format(time.RFC3339),
+	})
+}
+
+// fetchHealthdStatus 读取 homing-healthd /status（2s 超时）；不可达返回 nil。
+func fetchHealthdStatus() map[string]interface{} {
+	code, m, _, err := httpGetJSON(healthdHTTPClient, healthdBase+"/status", nil)
+	if err != nil || code != 200 || m == nil {
+		return nil
+	}
+	return m
+}
+
+func healthComponent(name, status, detail string) map[string]interface{} {
+	return map[string]interface{}{"name": name, "status": status, "detail": detail}
+}
+
+// heartbeatComponent 把心跳摘要映射成组件状态：ok / degraded / unknown。
+func heartbeatComponent(name string, hb heartbeatInfo) map[string]interface{} {
+	switch {
+	case !hb.Exists:
+		return healthComponent(name, "unknown", "心跳文件缺失")
+	case hb.Fresh && hb.OK:
+		return healthComponent(name, "ok", "")
+	case hb.Fresh:
+		d := hb.LastError
+		if d == "" {
+			d = "心跳 ok=false"
+		}
+		return healthComponent(name, "degraded", d)
+	default:
+		return healthComponent(name, "degraded", fmt.Sprintf("心跳已 %d 秒未更新", hb.AgeSeconds))
+	}
+}
+
+// readinessComponent 把 adminReadiness 的检查项转成组件状态（自愈循环首轮未跑时的兜底）。
+func readinessComponent(name string, check interface{}) map[string]interface{} {
+	m := jsonMap(check)
+	if m == nil {
+		return healthComponent(name, "unknown", "")
+	}
+	status := "ok"
+	if !boolv(m["ok"]) {
+		status = "degraded"
+		if str(m["status"]) == "failed" {
+			status = "failed"
+		}
+	}
+	return healthComponent(name, status, str(m["detail"]))
+}
+
+// mergeAdminEvents 合并管理台自愈事件与 healthd 事件（healthd 可达时），
+// 按时间升序返回最近 limit 条；UI 取末尾 5 条倒序展示。
+func mergeAdminEvents(healthd map[string]interface{}, limit int) []adminEvent {
+	merged := recentAdminEvents(0)
+	if healthd != nil {
+		if arr, ok := healthd["events"].([]interface{}); ok {
+			for _, item := range arr {
+				m, ok := item.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				merged = append(merged, adminEvent{
+					At: str(m["at"]), Component: str(m["component"]), Action: str(m["action"]),
+					Reason: str(m["reason"]), OK: boolv(m["ok"]), Detail: str(m["detail"]),
+				})
+			}
+		}
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		ti, oki := parseRFC3339Loose(merged[i].At)
+		tj, okj := parseRFC3339Loose(merged[j].At)
+		if oki && okj {
+			return ti.Before(tj)
+		}
+		return merged[i].At < merged[j].At
+	})
+	if limit > 0 && len(merged) > limit {
+		merged = merged[len(merged)-limit:]
+	}
+	return merged
+}
+
+// handleHealth 聚合 healthd /status、admin 自身检查、出口/代理心跳与最近自愈事件，供 UI 使用。
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	res := adminReadiness()
+	snap := sh.snapshot()
+
+	components := map[string]map[string]interface{}{}
+	coreComp := healthComponent("core", checkSnapshotStatus(snap.CoreReady), snap.CoreReady.Detail)
+	if snap.CoreReady.At.IsZero() {
+		coreComp = readinessComponent("core", res.Checks["core"])
+	}
+	stunComp := healthComponent("stun", checkSnapshotStatus(snap.StunReady), snap.StunReady.Detail)
+	if snap.StunReady.At.IsZero() {
+		stunComp = readinessComponent("stun", res.Checks["stun"])
+	}
+	components["core"] = coreComp
+	components["stun"] = stunComp
+	components["admin"] = healthComponent("admin", res.Status, res.Detail)
+	components["plumb"] = heartbeatComponent("plumb", snap.Plumb)
+	components["proxy"] = heartbeatComponent("proxy", snap.Proxy)
+	if ok, _, detail := egressReadiness(); ok {
+		components["egress"] = healthComponent("egress", "ok", "")
+	} else {
+		components["egress"] = healthComponent("egress", "degraded", detail)
+	}
+
+	// healthd 可达时优先用它的组件判定（除 admin 自身外），它是自愈动作的执行者。
+	healthd := fetchHealthdStatus()
+	if healthd != nil {
+		if arr, ok := healthd["components"].([]interface{}); ok {
+			for _, item := range arr {
+				m, ok := item.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				name := str(m["name"])
+				if name == "" || name == "admin" {
+					continue
+				}
+				components[name] = m
+			}
+		}
+	}
+
+	order := []string{"core", "stun", "admin", "plumb", "proxy", "egress"}
+	list := make([]map[string]interface{}, 0, len(order))
+	for _, name := range order {
+		if c, ok := components[name]; ok {
+			list = append(list, c)
+		}
+	}
+
+	cfg := loadEgressConfig()
+	egressInfo := map[string]interface{}{
+		"enabled":  cfg.Enabled,
+		"mode":     cfg.Mode,
+		"plumb":    snap.Plumb,
+		"proxy":    snap.Proxy,
+		"upstream": snap.Upstream,
+	}
+	writeJSON(w, 200, map[string]interface{}{
+		"version":          version,
+		"mode":             modeName(),
+		"status":           res.Status,
+		"updatedAt":        now.Format(time.RFC3339),
+		"checks":           res.Checks,
+		"components":       list,
+		"events":           mergeAdminEvents(healthd, 20),
+		"egress":           egressInfo,
+		"healthd":          healthd,
+		"healthdReachable": healthd != nil,
+		"lastReconcile":    res.LastReconcile,
+	})
 }
 
 // ---------- 客户端管理 ----------
@@ -1086,7 +2378,10 @@ func handleOverview(w http.ResponseWriter, r *http.Request) {
 	} else {
 		out["stun"] = stun
 	}
+	// stunHealth：端点年龄 / 最近打洞年龄 / 是否健康 / 错误原因（UI 概览直接展示，不再静默失败）
+	out["stunHealth"] = stunHealthInfo(stun, stunErr, time.Now())
 	if ep, err := readEndpointFile(); err == nil {
+		// endpointFile 只作参考：1.3.0 起以 STUN 自身状态 + 自愈对账为准。
 		out["endpointFile"] = ep
 	}
 	// 隧道 实际监听端口（用于和 v6 端口做一致性提示）
@@ -1369,12 +2664,7 @@ func refreshEgressClients() {
 		b.WriteString(ip + "\n")
 		n++
 	}
-	tmp := egressClientsPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
-		log.Printf("写出口客户端列表失败: %v", err)
-		return
-	}
-	if err := os.Rename(tmp, egressClientsPath); err != nil {
+	if err := writeFileAtomic(egressClientsPath, []byte(b.String()), 0o644); err != nil {
 		log.Printf("更新出口客户端列表失败: %v", err)
 		return
 	}
@@ -1443,15 +2733,54 @@ func listenPortOf(addr string) int {
 	return 0
 }
 
-// selfAPIBase 返回客户端通过隧道访问管理台自助接口的地址。
-// 管理台监听端口跟随 ADMIN_LISTEN；监听地址必须是 0.0.0.0/: 或宿主机
-// 隧道口地址，否则客户端访问不到（默认 :51822 即可）。
+// gatewayIP 从隧道核心接口的 addresses[0] 推导网关 IP（去掉 /xx 前缀）。
+// core 改隧道网段后这里自动跟随，客户端配置里的 probe.host / selfApi 也随之更新。
+func gatewayIP() string {
+	iface, err := readWGInterface()
+	if err != nil {
+		return ""
+	}
+	arr, _ := iface["addresses"].([]interface{})
+	if len(arr) == 0 {
+		return ""
+	}
+	addr := strings.TrimSpace(str(arr[0]))
+	if addr == "" {
+		return ""
+	}
+	if i := strings.Index(addr, "/"); i > 0 {
+		addr = addr[:i]
+	}
+	addr = strings.Trim(addr, "[]")
+	if ip := net.ParseIP(addr); ip != nil {
+		return ip.String()
+	}
+	return addr
+}
+
+// probePort 返回客户端探针回显端口（PROBE_PORT 环境变量，默认 51824，与 core 探针端口一致）。
+func probePort() int {
+	if v := strings.TrimSpace(os.Getenv("PROBE_PORT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 65535 {
+			return n
+		}
+	}
+	return 51824
+}
+
+// selfAPIBase 返回客户端通过隧道访问管理台自助接口的地址：
+// 主机取自核心接口网关 IP（跟随隧道网段），端口沿用 ADMIN_LISTEN。
 func selfAPIBase() string {
 	port := listenPortOf(listenAddr)
 	if port == 0 {
 		port = 51822
 	}
-	return fmt.Sprintf("http://10.8.0.1:%d", port)
+	host := gatewayIP()
+	if host == "" {
+		// core 暂时不可达时回退到默认隧道网关，保证配置生成不失败。
+		host = "10.8.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // localEgressIP 取本机走物理网络时的源 IP（用于推导局域网中继端点）。
@@ -1652,7 +2981,7 @@ func handleClientProbe(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = os.MkdirAll(dataDir, 0o755)
 		b, _ := json.MarshalIndent(v, "", "  ")
-		if err := os.WriteFile(clientProbePath, b, 0o600); err != nil {
+		if err := writeFileAtomic(clientProbePath, b, 0o600); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "保存失败：" + err.Error()})
 			return
 		}
@@ -1695,15 +3024,16 @@ func validPriority(p string) bool {
 
 func saveConnectSettings(v connectSettings) error {
 	v = normalizeConnectSettings(v)
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		return err
-	}
 	b, _ := json.MarshalIndent(v, "", "  ")
-	return os.WriteFile(connectCfgPath, b, 0o600)
+	return writeFileAtomic(connectCfgPath, b, 0o600)
 }
 
-// corePort 从 STUN 转发目标里取隧道核心端口（如 127.0.0.1:51820）。
+// corePort 返回隧道核心端口：优先用自愈循环 30s 内刷新的缓存（权威来自 core 接口），
+// 其次读 STUN 转发目标，最后回退 51820。
 func corePort() int {
+	if port, ok := cachedCorePort(); ok {
+		return port
+	}
 	if data, err := os.ReadFile(stunCfgPath); err == nil {
 		var cfg struct {
 			Target string `json:"target"`
@@ -1991,13 +3321,9 @@ func collectConnectEndpoints(cs connectSettings) []string {
 	}
 	if cs.StunEnabled {
 		if st, err := fetchStunStatus(); err == nil {
-			if cur, ok := st["current"].(map[string]interface{}); ok {
-				if a, _ := cur["address"].(string); a != "" {
-					add(a)
-				}
-			}
-			if v6, _ := st["v6Endpoint"].(string); v6 != "" {
-				add(v6)
+			// 打洞端点只在 lastStunOk 120 秒内才可信；过期的上次映射不再写入候选。
+			for _, ep := range stunPunchedEndpoints(st, time.Now()) {
+				add(ep)
 			}
 			if listen, _ := st["listen"].(string); listen != "" {
 				if port := listenPortOf(listen); port > 0 {
@@ -2182,7 +3508,43 @@ func handleGetNetwork(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
-// 修改接口：端口同步到 隧道核心、.env、STUN 转发目标，并重建隧道核心容器
+// restoreCorePort 在端口编排失败时尽力把核心监听端口改回旧值。
+func restoreCorePort(port int) {
+	if port <= 0 {
+		return
+	}
+	body, _ := json.Marshal(map[string]interface{}{"port": port})
+	if code, rb, err := coreDo("POST", "/api/admin/interface", body); err != nil || code != 200 {
+		log.Printf("恢复隧道核心端口 %d 失败: %v %s", port, err, truncateMsg(string(rb)))
+	}
+}
+
+// updateVPNEnvCorePort 维护分容器模式部署目录里的 .env CORE_PORT（单容器模式没有部署目录）。
+func updateVPNEnvCorePort(port int) error {
+	envPath := vpnDir + "/.env"
+	data, err := os.ReadFile(envPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	lines := strings.Split(string(data), "\n")
+	found := false
+	for i, ln := range lines {
+		if strings.HasPrefix(strings.TrimSpace(ln), "CORE_PORT=") {
+			lines[i] = fmt.Sprintf("CORE_PORT=%d", port)
+			found = true
+		}
+	}
+	if !found {
+		lines = append(lines, fmt.Sprintf("CORE_PORT=%d", port))
+	}
+	return writeFileAtomic(envPath, []byte(strings.Join(lines, "\n")), 0o600)
+}
+
+// 修改接口：端口同步到隧道核心并回读校验，合并写 STUN target，单容器写 /data/core-port，
+// 分容器重建打洞容器（任一步失败回滚 target / 旧端口并返回明确错误）。
 func handleSetPort(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Port int `json:"port"`
@@ -2192,10 +3554,17 @@ func handleSetPort(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "端口范围 1024-65535"})
 		return
 	}
+	configWriteMu.Lock()
+	defer configWriteMu.Unlock()
+
 	iface, err := readWGInterface()
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": "读取 隧道核心接口失败：" + err.Error()})
 		return
+	}
+	oldPort := int(int64v(iface["listenPort"]))
+	if oldPort == 0 {
+		oldPort = int(int64v(iface["port"]))
 	}
 	iface["port"] = req.Port
 	b, _ := json.Marshal(iface)
@@ -2203,57 +3572,78 @@ func handleSetPort(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": fmt.Sprintf("更新 隧道核心接口失败: %v %s", err, string(rb))})
 		return
 	}
-	// .env 只在分容器模式维护；单容器模式没有部署目录。
-	if !allInOne {
-		envPath := vpnDir + "/.env"
-		if data, err := os.ReadFile(envPath); err == nil {
-			lines := strings.Split(string(data), "\n")
-			found := false
-			for i, ln := range lines {
-				if strings.HasPrefix(strings.TrimSpace(ln), "CORE_PORT=") {
-					lines[i] = fmt.Sprintf("CORE_PORT=%d", req.Port)
-					found = true
-				}
-			}
-			if !found {
-				lines = append(lines, fmt.Sprintf("CORE_PORT=%d", req.Port))
-			}
-			_ = os.WriteFile(envPath, []byte(strings.Join(lines, "\n")), 0o600)
-		}
-	}
-	// STUN 配置 target（同时决定 IPv6 直连端口）
-	if data, err := os.ReadFile(stunCfgPath); err == nil {
-		var cfg map[string]interface{}
-		if json.Unmarshal(data, &cfg) == nil {
-			cfg["target"] = fmt.Sprintf("127.0.0.1:%d", req.Port)
-			nb, _ := json.MarshalIndent(cfg, "", "  ")
-			_ = os.WriteFile(stunCfgPath, nb, 0o600)
-		}
-	}
-	if allInOne {
-		// 单容器：core 端口由 core API 热更新；把端口写给 stun runner，它会重启 stun。
-		if err := os.WriteFile(corePortPath, []byte(fmt.Sprintf("%d\n", req.Port)), 0o644); err != nil {
-			writeJSON(w, 500, map[string]string{"error": "端口已更新，但写入 /data/core-port 失败：" + err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]interface{}{
-			"ok": true, "port": req.Port,
-			"v6Endpoint": fmt.Sprintf("[<v6>]:%d", req.Port),
-			"message":    "端口已更新，内置打洞进程会自动重启",
-		})
+	// 回读校验：以隧道核心读出来的实际端口为准，不能只相信 POST 返回。
+	back, err := readWGInterface()
+	if err != nil {
+		restoreCorePort(oldPort)
+		writeJSON(w, 500, map[string]string{"error": "端口已提交，但回读核心接口失败，已尽力恢复旧端口：" + err.Error()})
 		return
 	}
-	// 分容器模式：重建 隧道核心（端口是容器启动参数）
-	out, err := runCompose("up", "-d", "--force-recreate", "--no-deps", "homing-core")
-	msg := out
+	gotPort := int(int64v(back["listenPort"]))
+	if gotPort == 0 {
+		gotPort = int(int64v(back["port"]))
+	}
+	if gotPort != req.Port {
+		restoreCorePort(oldPort)
+		writeJSON(w, 500, map[string]string{"error": fmt.Sprintf("端口回读校验失败：期望 %d，核心实际 %d（已尽力恢复旧端口）", req.Port, gotPort)})
+		return
+	}
+
+	// STUN 配置 target：合并写（保留其它字段），记录旧值以便回滚。
+	oldTarget := ""
+	if cfg, err := readStunConfigMap(); err == nil {
+		oldTarget = str(cfg["target"])
+	}
+	if oldTarget == "" {
+		oldTarget = fmt.Sprintf("127.0.0.1:%d", oldPort)
+	}
+	if _, err := syncStunTarget(req.Port); err != nil {
+		restoreCorePort(oldPort)
+		writeJSON(w, 500, map[string]string{"error": "同步 STUN 转发目标失败，已恢复旧端口：" + err.Error()})
+		return
+	}
+	setCorePortCache(req.Port)
+
+	warnings := []string{}
+	if !allInOne {
+		if err := updateVPNEnvCorePort(req.Port); err != nil {
+			warnings = append(warnings, "更新部署目录 .env 失败（核心已热更新，仅影响容器重建）："+err.Error())
+		}
+	}
+
+	if allInOne {
+		// 单容器：core 端口由 core API 热更新；把端口写给 stun runner，它会重启 stun。
+		if err := writeFileAtomic(corePortPath, []byte(fmt.Sprintf("%d\n", req.Port)), 0o644); err != nil {
+			_ = restoreStunTarget(oldTarget)
+			restoreCorePort(oldPort)
+			writeJSON(w, 500, map[string]string{"error": "端口已更新，但写入 /data/core-port 失败，已回滚：" + err.Error()})
+			return
+		}
+		out := map[string]interface{}{
+			"ok": true, "port": req.Port, "readbackPort": gotPort,
+			"v6Endpoint": fmt.Sprintf("[<v6>]:%d", req.Port),
+			"message":    "端口已更新，内置打洞进程会自动重启",
+			"warnings":   warnings,
+		}
+		writeJSON(w, 200, out)
+		return
+	}
+	// 分容器模式：重建打洞容器让新 target 生效；失败要回滚 target 与核心端口并明确报错。
+	out, err := runCompose("up", "-d", "--force-recreate", "--no-deps", "homing-stun")
 	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": "端口已写入配置，但重建容器失败：" + err.Error() + "\n" + truncateMsg(msg)})
+		msg := "重建打洞容器失败，已回滚 STUN target 与核心端口：" + err.Error() + " " + truncateMsg(out)
+		if rbErr := restoreStunTarget(oldTarget); rbErr != nil {
+			msg += "；回滚 STUN target 失败：" + rbErr.Error()
+		}
+		restoreCorePort(oldPort)
+		writeJSON(w, 500, map[string]string{"error": msg})
 		return
 	}
 	writeJSON(w, 200, map[string]interface{}{
-		"ok": true, "port": req.Port,
+		"ok": true, "port": req.Port, "readbackPort": gotPort,
 		"v6Endpoint": fmt.Sprintf("[<v6>]:%d", req.Port),
-		"message":    truncateMsg(msg),
+		"message":    truncateMsg(out),
+		"warnings":   warnings,
 	})
 }
 
@@ -2330,6 +3720,9 @@ func handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 		}
 
 		old := currentSystemSettings()
+		oldClientNet := effectiveClientNet()
+		configWriteMu.Lock()
+		defer configWriteMu.Unlock()
 		msgs := []string{}
 		warnings := []string{}
 
@@ -2360,6 +3753,22 @@ func handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 		if err := saveSystemSettings(next); err != nil {
 			writeJSON(w, 500, map[string]string{"error": "保存设置失败：" + err.Error()})
 			return
+		}
+
+		// 3.5) 隧道网段变化后同步出口配置的 ClientNet（为空或仍跟随旧网段时才更新），
+		// 避免客户端网段改了、plumber 还在按旧网段分流。
+		if netStr != "" && netStr != oldClientNet {
+			if _, statErr := os.Stat(egressCfgPath); statErr == nil {
+				ecfg := loadEgressConfig()
+				if strings.TrimSpace(ecfg.ClientNet) == "" || ecfg.ClientNet == oldClientNet {
+					ecfg.ClientNet = netStr
+					if err := saveEgressConfig(ecfg); err != nil {
+						warnings = append(warnings, "同步出口客户端网段失败："+err.Error())
+					} else {
+						msgs = append(msgs, "出口客户端网段已同步为 "+netStr)
+					}
+				}
+			}
 		}
 
 		// 4) 打洞端口变化：分容器模式重建 homing-stun；单容器模式由 stun runner 自动重启。
@@ -2415,17 +3824,46 @@ func handleGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleSetConfig(w http.ResponseWriter, r *http.Request) {
-	var fc map[string]interface{}
-	if err := json.NewDecoder(r.Body).Decode(&fc); err != nil {
+	var patch map[string]interface{}
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "bad json"})
 		return
 	}
-	b, _ := json.MarshalIndent(fc, "", "  ")
-	if err := os.WriteFile(stunCfgPath, b, 0o600); err != nil {
-		writeJSON(w, 500, map[string]string{"error": err.Error()})
+	configWriteMu.Lock()
+	defer configWriteMu.Unlock()
+
+	// 读旧配置 → 只覆盖表单负责的字段（保留 target 等未知字段）→ 原子写 → 回读校验。
+	old, err := readStunConfigMap()
+	if err != nil {
+		addAdminEvent("stun", "config", "读取 STUN 配置失败", false, err.Error())
+		writeJSON(w, 500, map[string]string{"error": "读取旧配置失败，为避免损坏未写入：" + err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]interface{}{"ok": true})
+	merged := mergeStunConfig(old, patch)
+	if _, ok := merged["target"].(string); !ok || strings.TrimSpace(str(merged["target"])) == "" {
+		merged["target"] = fmt.Sprintf("127.0.0.1:%d", corePort())
+	}
+	if err := writeStunConfigMap(merged); err != nil {
+		writeJSON(w, 500, map[string]string{"error": "保存失败：" + err.Error()})
+		return
+	}
+	back, err := readStunConfigMap()
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "写入后回读失败：" + err.Error()})
+		return
+	}
+	for _, k := range stunConfigFormKeys {
+		if v, has := merged[k]; has && !reflect.DeepEqual(back[k], v) {
+			writeJSON(w, 500, map[string]string{"error": "写入校验失败：字段 " + k + " 未按预期保存"})
+			return
+		}
+	}
+	if target, _ := back["target"].(string); strings.TrimSpace(target) == "" {
+		writeJSON(w, 500, map[string]string{"error": "写入校验失败：STUN 转发目标 target 丢失"})
+		return
+	}
+	addAdminEvent("stun", "config", "STUN 运行配置已更新", true, "")
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "config": back})
 }
 
 // ---------- 可选 mihomo 出口（配置 + 启停 homing-egress） ----------
@@ -2465,6 +3903,19 @@ type egressRuntimeStatus struct {
 	Clients        int    `json:"clients"`
 	UpdatedAt      string `json:"updatedAt,omitempty"`
 	Message        string `json:"message,omitempty"`
+
+	// 1.3.0 状态真实性（新增字段，旧 UI 忽略）：
+	// status=ok/degraded/exited/disabled/unknown，degradedReason 说明原因。
+	Status                   string               `json:"status"`
+	DegradedReason           string               `json:"degradedReason,omitempty"`
+	HeartbeatAgeSeconds      int                  `json:"heartbeatAgeSeconds"`
+	HeartbeatFresh           bool                 `json:"heartbeatFresh"`
+	ProxyHeartbeatAgeSeconds int                  `json:"proxyHeartbeatAgeSeconds,omitempty"`
+	ProxyHeartbeatFresh      bool                 `json:"proxyHeartbeatFresh,omitempty"`
+	ProxyOK                  bool                 `json:"proxyOk,omitempty"`
+	ProxyEnabled             bool                 `json:"proxyEnabled,omitempty"`
+	TunSrc                   string               `json:"tunSrc,omitempty"`
+	Upstream                 *proxyUpstreamStatus `json:"upstream,omitempty"`
 }
 
 func defaultEgressConfig() egressConfig {
@@ -2687,6 +4138,37 @@ func validateIPv4CIDR(s string, allowEmpty bool) error {
 	return nil
 }
 
+// readProxyAPISecret 读取 mihomo external-controller 的 API 密钥（/data/proxy/api-secret）。
+func readProxyAPISecret() string {
+	b, err := os.ReadFile(proxyAPISecretPath)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// ensureProxyAPISecret 保证 mihomo external-controller 密钥存在：随机 16 字节 hex，
+// 写 /data/proxy/api-secret（0600），供 admin 与 proxy-runner 共用。
+func ensureProxyAPISecret() (string, error) {
+	if secret := readProxyAPISecret(); secret != "" {
+		return secret, nil
+	}
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	secret := hex.EncodeToString(raw)
+	if err := os.MkdirAll(proxyDir, 0o700); err != nil {
+		return "", err
+	}
+	if err := writeFileAtomic(proxyAPISecretPath, []byte(secret+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
+// saveEgressConfig 原子写出口三件套（egress.env / proxy/config.yaml / egress.json）。
+// egress.json 最后写，作为"配置已生效"的标记文件。
 func saveEgressConfig(c egressConfig) error {
 	c.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	dnsPort := 0
@@ -2705,31 +4187,80 @@ EGRESS_DNS_PORT=%d
 EGRESS_CLIENTS_FILE=/data/egress-clients
 `, boolToInt(c.Enabled), c.Mode, c.Tun, c.Table, c.ClientNet, c.DirectCIDRs,
 		c.DNSListen, dnsPort)
-	if err := os.WriteFile(egressEnvPath, []byte(env), 0o600); err != nil {
+	secret := ""
+	if c.Mode == "remote" {
+		s, err := ensureProxyAPISecret()
+		if err != nil {
+			return fmt.Errorf("生成 mihomo API 密钥失败: %w", err)
+		}
+		secret = s
+	}
+	if err := writeFileAtomic(egressEnvPath, []byte(env), 0o600); err != nil {
 		return err
 	}
 	if c.Mode == "remote" {
 		if err := os.MkdirAll(proxyDir, 0o700); err != nil {
 			return err
 		}
-		if err := os.WriteFile(proxyConfigPath, []byte(renderProxyConfig(c)), 0o600); err != nil {
+		if err := writeFileAtomic(proxyConfigPath, []byte(renderProxyConfigWithSecret(c, secret)), 0o600); err != nil {
 			return err
 		}
 	}
-	// egress.json 最后写，作为“配置已生效”的标记
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(egressCfgPath, b, 0o600)
+	return writeFileAtomic(egressCfgPath, b, 0o600)
 }
 
-// renderProxyConfig 生成本机 mihomo 的配置：TUN 只负责接住 plumber 送来的流量，
-// 所有出站统一走远端 HTTP/SOCKS5 代理。
+// egressConfigFiles 是出口保存/回滚涉及的文件（留空表示原来不存在）。
+var egressConfigFiles = []string{egressEnvPath, proxyConfigPath, egressCfgPath}
+
+// rollbackEgressConfig 出口保存/启停失败时把配置回滚到上一份快照，
+// 并尽力把容器运行状态恢复成旧配置对应的样子（不再强制 Enabled=false）。
+func rollbackEgressConfig(old egressConfig, snaps []fileSnapshot) string {
+	var errs []string
+	if err := restoreFileSnapshots(snaps); err != nil {
+		errs = append(errs, "恢复配置文件失败："+err.Error())
+		log.Printf("出口配置回滚失败: %v", err)
+	}
+	if allInOne {
+		return strings.Join(errs, "；")
+	}
+	if old.Enabled {
+		if old.Mode == "remote" {
+			if out, err := runEgressCompose("up", "-d", "--no-deps", "homing-proxy"); err != nil {
+				errs = append(errs, "恢复旧代理容器失败："+truncateMsg(out))
+			} else {
+				waitContainerState("homing-proxy", true, 5*time.Second)
+			}
+		} else if out, err := runEgressCompose("stop", "homing-proxy"); err != nil {
+			errs = append(errs, "停止多余代理容器失败："+truncateMsg(out))
+		}
+		if out, err := runEgressCompose("up", "-d", "--no-deps", "homing-egress"); err != nil {
+			errs = append(errs, "恢复旧出口容器失败："+truncateMsg(out))
+		}
+	} else if out, err := runEgressCompose("stop", "homing-egress", "homing-proxy"); err != nil {
+		errs = append(errs, "停止新启动的出口容器失败："+truncateMsg(out))
+	}
+	return strings.Join(errs, "；")
+}
+
+// renderProxyConfig 兼容旧调用：不注入 API 密钥（仅测试/预览用）。
 func renderProxyConfig(c egressConfig) string {
+	return renderProxyConfigWithSecret(c, "")
+}
+
+// renderProxyConfigWithSecret 生成本机 mihomo 的配置：TUN 只负责接住 plumber 送来的流量，
+// 所有出站统一走远端 HTTP/SOCKS5 代理；同时开放本机 external-controller 供 admin 探测上游。
+func renderProxyConfigWithSecret(c egressConfig, secret string) string {
 	var b strings.Builder
 	b.WriteString("# 由 homing-admin 生成，勿手改\n")
 	b.WriteString("mixed-port: 0\nallow-lan: false\nmode: rule\nlog-level: info\nipv6: false\n")
+	b.WriteString("external-controller: 127.0.0.1:19090\n")
+	if secret != "" {
+		fmt.Fprintf(&b, "secret: %q\n", secret)
+	}
 	b.WriteString("profile:\n  store-selected: false\n  store-fake-ip: false\n")
 
 	servers := splitCSV(c.DNSServer)
@@ -2802,10 +4333,21 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-func containerStatus(name string) string {
-	out, err := exec.Command("docker", "inspect", "-f", "{{.State.Status}}", name).Output()
-	if err != nil {
+// classifyDockerErr 区分"docker 不可用"与"容器不存在"，避免把 docker 故障误报成容器状态。
+func classifyDockerErr(out []byte, err error) string {
+	msg := strings.ToLower(string(out) + " " + err.Error())
+	if strings.Contains(msg, "no such object") || strings.Contains(msg, "no such container") ||
+		strings.Contains(msg, "no such network") || strings.Contains(msg, "not found") {
 		return "missing"
+	}
+	return "docker-unavailable"
+}
+
+// containerStatus 返回容器状态（running/exited/...）；docker 不可用返回 "docker-unavailable"。
+func containerStatus(name string) string {
+	out, err := dockerCombinedOutput("inspect", "-f", "{{.State.Status}}", name)
+	if err != nil {
+		return classifyDockerErr(out, err)
 	}
 	s := strings.TrimSpace(string(out))
 	if s == "" {
@@ -2819,7 +4361,7 @@ func egressContainerStatus() string {
 }
 
 func containerLogTail(name string, max int) string {
-	out, err := exec.Command("docker", "logs", "--tail", "8", name).CombinedOutput()
+	out, err := dockerCombinedOutput("logs", "--tail", "8", name)
 	if err != nil && len(out) == 0 {
 		return ""
 	}
@@ -2839,14 +4381,18 @@ func egressTunReady(tun string) bool {
 	return err == nil
 }
 
+// egressFileStatus 是 plumber 写的 /data/egress-status.json（1.3.0 起新增 gen/heartbeatAt/tunSrc）。
 type egressFileStatus struct {
-	Enabled   int    `json:"enabled"`
-	Applied   bool   `json:"applied"`
-	Mode      string `json:"mode"`
-	DNSPort   int    `json:"dnsPort"`
-	Clients   int    `json:"clients"`
-	UpdatedAt string `json:"updatedAt"`
-	Message   string `json:"message"`
+	Enabled     int    `json:"enabled"`
+	Applied     bool   `json:"applied"`
+	Mode        string `json:"mode"`
+	DNSPort     int    `json:"dnsPort"`
+	Clients     int    `json:"clients"`
+	UpdatedAt   string `json:"updatedAt"`
+	HeartbeatAt string `json:"heartbeatAt"`
+	Gen         string `json:"gen"`
+	TunSrc      string `json:"tunSrc"`
+	Message     string `json:"message"`
 }
 
 func readEgressStatusFile() egressFileStatus {
@@ -2862,11 +4408,17 @@ func readEgressStatusFile() egressFileStatus {
 }
 
 type proxyRunStatus struct {
-	Running   bool   `json:"running"`
-	PID       int    `json:"pid"`
-	Tun       string `json:"tun"`
-	UpdatedAt string `json:"updatedAt"`
-	Message   string `json:"message"`
+	Running      bool   `json:"running"`
+	Enabled      bool   `json:"enabled"`
+	OK           bool   `json:"ok"`
+	PID          int    `json:"pid"`
+	Tun          string `json:"tun"`
+	TunReady     bool   `json:"tunReady"`
+	APIOk        bool   `json:"apiOk"`
+	LastError    string `json:"lastError"`
+	RestartCount int    `json:"restartCount"`
+	UpdatedAt    string `json:"updatedAt"`
+	Message      string `json:"message"`
 }
 
 func readProxyStatus() proxyRunStatus {
@@ -2881,37 +4433,91 @@ func readProxyStatus() proxyRunStatus {
 	return st
 }
 
+// heartbeatContainerState 用心跳新鲜度推断进程状态：running / unknown / exited。
+func heartbeatContainerState(hb heartbeatInfo, ttl time.Duration) string {
+	switch {
+	case !hb.Exists:
+		return "unknown"
+	case hb.Fresh:
+		return "running"
+	case hb.AgeSeconds >= 0 && time.Duration(hb.AgeSeconds)*time.Second <= 3*ttl:
+		return "unknown"
+	default:
+		return "exited"
+	}
+}
+
+// optional 给提示串加"："前缀，空串返回空。
+func optional(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	return "：" + s
+}
+
+// egressStatus 汇总出口真实状态：running/applied 以心跳文件新鲜度为准，
+// 不再用 cfg.Enabled 伪造 single 容器的 running 状态。
 func egressStatus(cfg egressConfig) egressRuntimeStatus {
+	now := time.Now()
 	st := readEgressStatusFile()
-	container := egressContainerStatus()
+	hbAge, hbValid := fileHeartbeatAge(egressStatusPath, "heartbeatAt")
+	hbFresh := hbValid && freshWithin(hbAge, heartbeatFreshPlumb)
+	plumbHB := readHeartbeatFile(plumbHealthPath, heartbeatFreshPlumb, now)
+	proxyHB := readHeartbeatFile(proxyHealthPath, heartbeatFreshProxy, now)
+
+	container := ""
 	proxyContainer := ""
 	if allInOne {
-		// 单容器没有 docker 容器可查：出口进程是否在跑由配置决定，
-		// remote 代理看 proxy runner 写的状态文件。
-		container = "exited"
-		if cfg.Enabled {
+		// 单容器没有 docker 容器可查：以心跳文件新鲜度为准。
+		container = heartbeatContainerState(plumbHB, heartbeatFreshPlumb)
+		if !plumbHB.Exists && hbFresh {
+			// 兼容旧 plumber（只写 egress-status.json）：状态文件新鲜即视为在运行。
 			container = "running"
 		}
 		if cfg.Mode == "remote" {
-			proxyContainer = "exited"
-			if readProxyStatus().Running {
+			if proxyRunnerRunningNow() {
 				proxyContainer = "running"
+			} else {
+				proxyContainer = heartbeatContainerState(proxyHB, heartbeatFreshProxy)
 			}
 		}
-		if !cfg.Enabled || (cfg.Mode == "remote" && proxyContainer != "running") {
-			st.Applied = false
-			st.Clients = 0
-		}
 	} else {
+		container = egressContainerStatus()
 		if cfg.Mode == "remote" {
 			proxyContainer = containerStatus("homing-proxy")
 		}
-		// 容器不在运行时，不要相信上次残留的 applied 状态
-		if container != "running" || (cfg.Mode == "remote" && proxyContainer != "running") {
-			st.Applied = false
-			st.Clients = 0
-		}
 	}
+
+	applied := cfg.Enabled && hbFresh && st.Applied && container == "running"
+	if cfg.Mode == "remote" && proxyContainer != "running" {
+		applied = false
+	}
+	clients := 0
+	if applied {
+		clients = st.Clients
+	}
+
+	status, reason := "ok", ""
+	switch {
+	case !cfg.Enabled:
+		status = "disabled"
+	case container == "docker-unavailable":
+		status, reason = "unknown", "Docker 不可用，无法确认出口容器状态"
+	case container == "missing" || container == "exited":
+		status, reason = "exited", "出口容器/进程未运行"
+	case cfg.Mode == "remote" && (proxyContainer == "missing" || proxyContainer == "exited" ||
+		proxyContainer == "unknown" || proxyContainer == "docker-unavailable"):
+		status, reason = "degraded", "本机代理未运行（状态 "+proxyContainer+"）"
+	case !hbValid:
+		status, reason = "degraded", "出口状态心跳文件缺失"
+	case !hbFresh:
+		status, reason = "degraded", fmt.Sprintf("出口状态心跳已 %d 秒未更新", hbAge)
+	case !st.Applied:
+		status, reason = "degraded", "策略路由未应用"+optional(st.Message)
+	case !plumbHB.Fresh:
+		status, reason = "degraded", "plumber 心跳过期或缺失"
+	}
+
 	if st.UpdatedAt == "" && cfg.UpdatedAt != "" {
 		st.UpdatedAt = cfg.UpdatedAt
 	}
@@ -2919,26 +4525,45 @@ func egressStatus(cfg egressConfig) egressRuntimeStatus {
 	if cfg.Mode != "remote" || !cfg.Enabled {
 		dnsPort = 0
 	}
-	return egressRuntimeStatus{
-		Mode:           cfg.Mode,
-		Container:      container,
-		ProxyContainer: proxyContainer,
-		Tun:            cfg.Tun,
-		TunReady:       egressTunReady(cfg.Tun),
-		RulesApplied:   st.Applied,
-		DNSPort:        dnsPort,
-		Clients:        st.Clients,
-		UpdatedAt:      st.UpdatedAt,
-		Message:        st.Message,
+	out := egressRuntimeStatus{
+		Mode: cfg.Mode, Container: container, ProxyContainer: proxyContainer,
+		Tun: cfg.Tun, TunReady: egressTunReady(cfg.Tun),
+		RulesApplied: applied, DNSPort: dnsPort, Clients: clients,
+		UpdatedAt: st.UpdatedAt, Message: st.Message,
+		Status:                   status,
+		DegradedReason:           reason,
+		HeartbeatAgeSeconds:      hbAge,
+		HeartbeatFresh:           hbFresh,
+		ProxyHeartbeatAgeSeconds: proxyHB.AgeSeconds,
+		ProxyHeartbeatFresh:      proxyHB.Fresh,
+		ProxyOK:                  proxyHB.OK,
+		ProxyEnabled:             proxyHB.Enabled,
+		TunSrc:                   st.TunSrc,
 	}
+	if cfg.Enabled && cfg.Mode == "remote" {
+		snap := sh.snapshot()
+		if snap.Upstream.At != "" {
+			up := snap.Upstream
+			out.Upstream = &up
+		}
+	}
+	return out
+}
+
+// proxyRunnerRunningNow 判断本机 mihomo 是否在运行：优先 1.3.0 心跳文件，兼容旧 /data/proxy/status.json。
+func proxyRunnerRunningNow() bool {
+	hb := readHeartbeatFile(proxyHealthPath, heartbeatFreshProxy, time.Now())
+	if hb.Exists {
+		return hb.Fresh && (hb.Running || hb.OK)
+	}
+	return readProxyStatus().Running
 }
 
 // waitAllInOneProxy 等 proxy runner 把 mihomo 拉起来、TUN 就绪。
 func waitAllInOneProxy(tun string, timeout time.Duration) (bool, string) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		ps := readProxyStatus()
-		if ps.Running && egressTunReady(tun) {
+		if proxyRunnerRunningNow() && egressTunReady(tun) {
 			return true, ""
 		}
 		time.Sleep(250 * time.Millisecond)
@@ -3002,7 +4627,12 @@ func handleEgress(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "GET":
 		cfg := loadEgressConfig()
-		writeJSON(w, 200, map[string]interface{}{"config": cfg, "status": egressStatus(cfg)})
+		st := egressStatus(cfg)
+		out := map[string]interface{}{"config": cfg, "status": st}
+		if st.Upstream != nil {
+			out["upstream"] = st.Upstream
+		}
+		writeJSON(w, 200, out)
 	case "POST":
 		var req egressConfig
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -3032,18 +4662,39 @@ func handleEgress(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
+
+		// 出口保存/启停是配置事务：串行执行，写前快照，任一步失败回滚旧配置
+		// （不再强制把 Enabled 改成 false，保持"配置即事实"）。
+		configWriteMu.Lock()
+		defer configWriteMu.Unlock()
+		oldCfg := loadEgressConfig()
+		snaps := snapshotFiles(egressConfigFiles...)
 		if err := saveEgressConfig(req); err != nil {
-			writeJSON(w, 500, map[string]string{"error": "保存配置失败: " + err.Error()})
+			rollbackErr := rollbackEgressConfig(oldCfg, snaps)
+			msg := "保存配置失败（已回滚旧配置）：" + err.Error()
+			if rollbackErr != "" {
+				msg += "；" + rollbackErr
+			}
+			cfg := loadEgressConfig()
+			writeJSON(w, 500, map[string]interface{}{"error": msg, "config": cfg, "status": egressStatus(cfg)})
 			return
 		}
 		refreshEgressClients()
+		fail := func(code int, msg string) {
+			rollbackErr := rollbackEgressConfig(oldCfg, snaps)
+			if rollbackErr != "" {
+				msg += "；回滚告警：" + rollbackErr
+			}
+			log.Printf("出口保存失败，已回滚旧配置: %s", msg)
+			cfg := loadEgressConfig()
+			writeJSON(w, code, map[string]interface{}{"error": msg, "config": cfg, "status": egressStatus(cfg)})
+		}
+
 		if allInOne {
 			// 单容器：没有 compose 可调，配置已落盘，由 plumber / proxy runner 生效。
 			if req.Enabled && req.Mode == "remote" {
 				if ok, msg := waitAllInOneProxy(req.Tun, 12*time.Second); !ok {
-					req.Enabled = false
-					_ = saveEgressConfig(req)
-					writeJSON(w, 502, map[string]string{"error": "启动内置代理失败：" + msg})
+					fail(502, "启动内置代理失败："+msg)
 					return
 				}
 			} else if req.Enabled {
@@ -3061,52 +4712,46 @@ func handleEgress(w http.ResponseWriter, r *http.Request) {
 				// 先起本机代理，TUN 出现后 plumber 才会应用策略路由
 				out, err := runEgressCompose("up", "-d", "--no-deps", "--force-recreate", "homing-proxy")
 				if err != nil {
-					_, _ = runEgressCompose("stop", "homing-egress", "homing-proxy")
-					req.Enabled = false
-					_ = saveEgressConfig(req)
-					writeJSON(w, 502, map[string]string{"error": "启动本机代理失败: " + err.Error() + " " + out})
+					fail(502, "启动本机代理失败: "+err.Error()+" "+out)
 					return
 				}
 				if st := waitContainerState("homing-proxy", true, 8*time.Second); st != "running" {
 					logs := containerLogTail("homing-proxy", 700)
-					_, _ = runEgressCompose("stop", "homing-egress", "homing-proxy")
-					req.Enabled = false
-					_ = saveEgressConfig(req)
 					msg := "本机代理未运行（" + st + "）"
 					if logs != "" {
 						msg += "：" + logs
 					}
-					writeJSON(w, 502, map[string]string{"error": msg})
+					fail(502, msg)
 					return
 				}
 				if !waitEgressTun(req.Tun, 8*time.Second) {
 					logs := containerLogTail("homing-proxy", 900)
-					_, _ = runEgressCompose("stop", "homing-egress", "homing-proxy")
-					req.Enabled = false
-					_ = saveEgressConfig(req)
 					msg := "本机代理 TUN " + req.Tun + " 未出现"
 					if logs != "" {
 						msg += "：" + logs
 					}
-					writeJSON(w, 502, map[string]string{"error": msg})
+					fail(502, msg)
 					return
 				}
 			} else {
-				// 本机 TUN 模式不需要 homing-proxy
-				_, _ = runEgressCompose("stop", "homing-proxy")
+				// 本机 TUN 模式不需要 homing-proxy；停止失败要报错，不能静默吞掉。
+				if out, err := runEgressCompose("stop", "homing-proxy"); err != nil {
+					fail(502, "停止 homing-proxy 失败: "+err.Error()+" "+out)
+					return
+				}
 			}
 			out, err := runEgressCompose("up", "-d", "--no-deps", "--force-recreate", "homing-egress")
 			if err != nil {
-				_, _ = runEgressCompose("stop", "homing-egress", "homing-proxy")
-				req.Enabled = false
-				_ = saveEgressConfig(req)
-				writeJSON(w, 502, map[string]string{"error": "启动 homing-egress 失败: " + err.Error() + " " + out})
+				fail(502, "启动 homing-egress 失败: "+err.Error()+" "+out)
 				return
 			}
 			waitContainerState("homing-egress", true, 5*time.Second)
 		} else {
-			// 停止失败不阻塞保存（容器可能本来就没启动）
-			_, _ = runEgressCompose("stop", "homing-egress", "homing-proxy")
+			// 停止失败不再静默：回滚配置并明确报错。
+			if out, err := runEgressCompose("stop", "homing-egress", "homing-proxy"); err != nil {
+				fail(502, "停止出口容器失败: "+err.Error()+" "+out)
+				return
+			}
 			waitContainerState("homing-egress", false, 5*time.Second)
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -3321,7 +4966,7 @@ func handleEgressTest(w http.ResponseWriter, r *http.Request) {
 	res := egressTestResult{Mode: cfg.Mode, TunReady: egressTunReady(cfg.Tun)}
 	if cfg.Mode == "remote" {
 		res.Proxy = proxyURLText(cfg)
-		res.ProxyRunning = readProxyStatus().Running
+		res.ProxyRunning = proxyRunnerRunningNow()
 	}
 	if !cfg.Enabled {
 		res.Message = "出口未启用：先打开「启用出口」并保存，再测试"
@@ -3379,6 +5024,7 @@ func main() {
 		log.Printf("未设置 ADMIN_PASSWORD，首次启动使用默认密码 admin123，请登录后尽快修改")
 	}
 	loadAccount()
+	loadAdminEvents()
 	// 让 plumber 的客户端列表始终跟 core 保持一致（core 重启/手动改数据也能自愈）
 	refreshEgressClients()
 	go func() {
@@ -3388,9 +5034,14 @@ func main() {
 			refreshEgressClients()
 		}
 	}()
+	// 1.3.0 自愈对账循环：单 goroutine，15s 一轮（core 端口/stun target/公告板/心跳/上游探测）
+	go selfhealLoop()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	// 1.3.0 功能健康：/readyz 返回 JSON（ok|degraded 200，failed 503），供 healthd/巡检读取。
+	mux.HandleFunc("/readyz", handleReadyz)
+	mux.HandleFunc("/api/health", requireAuth(handleHealth))
 	mux.HandleFunc("/api/login", handleLogin)
 	mux.HandleFunc("/api/login/2fa", handleLogin2FA)
 	mux.HandleFunc("/api/logout", handleLogout)
@@ -3595,17 +5246,29 @@ func clientProfileJSON(id string) ([]byte, error) {
 	return json.Marshal(prof)
 }
 
-// enrichProfile 补上「当前端点 / 公告板 / 候选端点」（core 返回的 profile 不含这些环境信息）。
+// enrichProfile 补上「当前端点 / 公告板 / 候选端点 / 探针目标 / 自助接口」；
+// core 返回的 profile 不含这些环境信息。
 func enrichProfile(prof map[string]interface{}) {
-	// 隧道内自助接口地址（客户端通过隧道访问 10.8.0.1 上的管理台）
-	prof["selfApi"] = selfAPIBase()
 	// 1) 连接方式：peer endpoint / 候选端点 / 公告板偏好（STUN 开关 + v4/v6 优先级）
 	applyConnectToProfile(prof)
-	// 2) 客户端探针默认参数（管理台「客户端探针默认参数」保存过才注入；
-	//    客户端配置里已有 probe 时以客户端为准）
-	if v, configured := loadClientProbeDefaults(); configured {
-		if _, has := prof["probe"]; !has {
-			prof["probe"] = clientProbeToMap(v)
+
+	// 2) 客户端探针：注入 core 探针回显地址（跟随隧道网段）。
+	// 客户端配置里已有 probe 字段时只补 host/port，不覆盖客户端自己的间隔/阈值。
+	defaults, _ := loadClientProbeDefaults()
+	probe, _ := prof["probe"].(map[string]interface{})
+	if probe == nil {
+		probe = clientProbeToMap(defaults)
+	}
+	if host := gatewayIP(); host != "" {
+		if _, has := probe["host"]; !has {
+			probe["host"] = host
 		}
 	}
+	if _, has := probe["port"]; !has {
+		probe["port"] = probePort()
+	}
+	prof["probe"] = probe
+
+	// 3) 隧道内自助接口地址（客户端通过隧道访问管理台，主机跟随隧道网段网关）
+	prof["selfApi"] = selfAPIBase()
 }

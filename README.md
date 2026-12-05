@@ -14,6 +14,7 @@
 - **管理台开箱即用**：账户登录 + TOTP 二次验证、设备与密钥管理、连接方式、DNS 公告板、探针参数、出口配置。
 - **客户端自动跟随**：端点热切换、健康探针、断线软恢复；支持扫码 / 文件导入、多配置切换。
 - **可选代理出口**：按客户端把 IPv4 流量送到本机 TUN 或远端 HTTP/SOCKS5 代理，IPv6 始终直连；支持「管理员授权 + 用户自助开关」。
+- **功能级自愈**：新增 `homing-healthd` 守护进程，持续探测各组件 `/readyz` 与心跳；隧道接口/peer/NAT/打洞端点/公告板/出口规则被破坏或组件假死时先自动修复、修不好才重启，事件在管理台「系统自愈」卡片可查。
 
 ## 架构
 
@@ -43,6 +44,7 @@ flowchart LR
 | **homing-core** | 隧道核心：内核隧道接口 + IPv4 MASQUERADE / IPv6 NAT66 + 客户端管理 API |
 | **homing-stun** | 打洞 / 中继：没有公网 IP 时发现公网 UDP 端点，支持 UPnP、端点变化通知、DNS 公告板 |
 | **homing-admin** | 管理台：栈状态、客户端管理、探测参数、连接方式 / 优先级、DNS 公告板、出口配置，自带登录与 TOTP |
+| **homing-healthd** | 自愈守护：探测 core/stun `/readyz`、admin 存活、plumb/proxy 心跳；连续失败才重启对应组件，退避 + 事件记录 |
 | **客户端** | Android、UOS/Linux 桌面与 Windows，支持扫码 / 配置导入、端点自动跟随、换网自动重建与手动强制重建 |
 | **出口（可选）** | 按客户端把 IPv4 流量策略路由到本机 TUN，或经本机透明代理转给远端代理端口 |
 
@@ -54,6 +56,7 @@ flowchart LR
 | `51821` | TCP | `127.0.0.1` | 核心本地 API，仅管理台调用 |
 | `51822` | TCP | `ADMIN_LISTEN` | 管理台，只在内网 / 隧道内访问 |
 | `51824` | UDP | `10.8.0.1` | 隧道内探针回显 |
+| `51825` | TCP | `127.0.0.1` | 自愈守护状态接口 `/healthz`、`/status` |
 | `51830` | UDP | 全部网卡 | 打洞 / 中继入口 |
 | `51831` | TCP | `127.0.0.1` | 打洞状态接口 |
 | `18081` | TCP | 全部网卡 | 打洞公网自检页 |
@@ -81,6 +84,28 @@ flowchart LR
 **7. 客户端把"恢复"当成一等公民。**
 端点定期刷新、握手失败分级重试、探针异常时软恢复而不是直接断开；配置里保存多个候选端点和优先级，网络变化时按顺序尝试。弱网 / 切网场景下比"连不上就报错"更实用。
 
+**8. 服务端把"自愈"拆成三层，能进程内修复的绝不重启。**
+- 第一层：组件内部对账。core 每周期读内核真实状态，修复接口/地址/peer/NAT 漂移；stun 发布协调器失败退避重试并定期对账；plumber 每轮把期望规则与实际 iptables/ip rule 对比补齐。
+- 第二层：功能健康。core/stun/admin 暴露 `/readyz`（接口、WG、NAT、转发、探针、端点、发布），plumber/proxy 写心跳文件；"进程活着但功能坏了"能被识别出来。
+- 第三层：`homing-healthd`。只有持续失败（连续 3 次探测/心跳过期）才动作；all 模式用 `sv force-stop` + `sv start`，分容器模式用 `docker restart`，带 15s→45s→2m→5m 退避、启动宽限与事件记录，避免重启风暴。
+- 出口按 fail-closed 处理：TUN 不可用时给代理客户端加 blackhole，宁可断网也不回落到直连泄漏。
+
+## 自愈与健康检查（1.3.0）
+
+| 组件 | 健康入口 | 说明 |
+| --- | --- | --- |
+| core | `127.0.0.1:51821/readyz` | 接口/地址/WG 私钥与 peer/NAT 规则/转发/探针回显；失败 503 |
+| stun | `127.0.0.1:51831/readyz` | 打洞 socket、STUN 最近成功时间、端点新鲜度、公告板发布状态；失败 503 |
+| admin | `:51822/readyz` | core/stun 可达性、数据目录可写、自愈对账循环是否在跑（依赖不可达只降级） |
+| healthd | `127.0.0.1:51825/status` | 各组件实时状态、最近自愈事件（管理台概览页「系统自愈」卡片读取） |
+| plumber/proxy | `/data/health/plumb.json`、`proxy.json` | 每轮/每 2s 写心跳，healthd 与容器 healthcheck 按新鲜度判定 |
+
+- 事件与快照：`/data/health/events.json`（最近 200 条）、`selfheal.json`、`admin-events.json`（管理台对账动作）。
+- 管理台概览页新增「系统自愈」卡片：组件状态 + 最近事件；出口页显示代理心跳与上游探测结果。
+- 可用环境变量：`SELFHEAL_ENABLED=0`（只探测告警不重启）、`SELFHEAL_DRY_RUN=1`（只记录动作）、`SELFHEAL_STARTUP_GRACE`、`SELFHEAL_PROBE_INTERVAL`。
+- 宿主机 `sysctl`（`ip_forward`、IPv6 forwarding）仍建议在宿主机预置；容器无写入权限时 core 只把该项记为提示，不影响 IPv4 就绪。
+- 故障注入验收：`sudo bash scripts/fault-inject.sh`（测试环境用，会短暂中断隧道；覆盖进程崩溃、接口漂移、规则被清、组件假死、出口 TUN 丢失、mihomo 被杀、端口变更等场景）。
+
 ## 目录结构
 
 ```text
@@ -88,6 +113,7 @@ server/
   homing-core/      隧道核心（Go）
   stun-gateway/     打洞 / 中继（Go）
   gateway-admin/    管理台与出口编排（Go，内嵌前端页面）
+  homing-healthd/   自愈守护（Go，功能健康探测 + 重启编排）
   docker/           容器入口、策略路由脚本
 client-android/     Android 客户端（Kotlin）
 client-uos/         UOS / Linux 桌面客户端（Python Gtk3 + Go helper）
@@ -109,7 +135,7 @@ docker-compose.hub.yml     单容器模式（直接拉 Docker Hub 镜像）
 
 ### 方式一：直接用 Docker Hub 镜像（不克隆仓库）
 
-镜像：`gjl168168/homing:1.2.5`，`latest` 同版本。
+镜像：`gjl168168/homing:1.3.0`，`latest` 同版本。
 
 #### docker run（单容器）
 
@@ -124,7 +150,7 @@ docker run -d --name homing --restart unless-stopped \
   -v /lib/modules:/lib/modules:ro \
   -e TZ=Asia/Shanghai \
   -e ADMIN_PASSWORD='改成你的登录密码' \
-  gjl168168/homing:1.2.5 all
+  gjl168168/homing:1.3.0 all
 ```
 
 #### docker compose（单容器，推荐）
@@ -139,7 +165,7 @@ HOMING_DATA_DIR=/opt/homing/data ADMIN_PASSWORD='改成你的登录密码' \
 升级：
 
 ```bash
-docker pull gjl168168/homing:1.2.5
+docker pull gjl168168/homing:1.3.0
 docker compose -f docker-compose.hub.yml up -d --force-recreate
 ```
 
@@ -151,7 +177,7 @@ docker compose -f docker-compose.hub.yml up -d --force-recreate
 git clone https://github.com/gjl6/homing-vpn.git /opt/homing
 cd /opt/homing
 cp .env.example .env
-# .env 里设置：HOMING_IMAGE_PREFIX=gjl168168/   HOMING_VERSION=1.2.5
+# .env 里设置：HOMING_IMAGE_PREFIX=gjl168168/   HOMING_VERSION=1.3.0
 docker compose pull
 docker compose up -d --no-build
 ```
@@ -247,7 +273,7 @@ docker compose -f docker-compose.single.yml up -d --build
 
 | 位置 | 填什么 |
 | --- | --- |
-| 镜像 | `gjl168168/homing:1.2.5`（或导入离线 tar 包） |
+| 镜像 | `gjl168168/homing:1.3.0`（或导入离线 tar 包） |
 | 命令 / CMD | `all`；1.2.2 起也可以留空，镜像默认就是 `all` |
 | 网络 | `host`（使用与宿主机相同的网络） |
 | 端口设置 | 会自动显示 `51822/tcp`（管理台）、`18081/tcp`（公网自检页）、`51820/udp`（隧道）；host 网络下不需要再做映射，能看到即可 |

@@ -1,14 +1,19 @@
-// gateway-stun: 自研 STUN 打洞 + 隧道 中继 + 端点发布 + 状态接口
+// gateway-stun: 自研 STUN 打洞 + 隧道 中继 + 端点发布 + 状态接口（1.3.0 自愈版）
 //
-// 1. 用同一个 UDP socket 向多个 STUN 服务器查询公网映射，每 15s 保活；
-// 2. 同一 socket 接收 隧道 客户端包，中继给本机 隧道核心（默认 127.0.0.1:500），回包按会话送回；
-// 3. 端点变化发布：状态文件 / ntfy / 自定义命令 / Cloudflare TXT；
-// 4. HTTP 状态接口（默认 :51831）给管理页用：当前端点、STUN 健康、发布历史、中继统计；
-// 5. 运行配置热加载：/data/stun/config.json（STUN 服务器、推送、TXT），10s 轮询，无需重启。
+//  1. 用同一个 UDP socket 向多个 STUN 服务器查询公网映射，每 15s 保活；
+//     STUN 服务器域名直连公共 DNS 解析（绕过容器 /etc/resolv.conf 的 fake-ip）；
+//  2. 端点稳定化投票：候选 mapping 连续 2 轮一致（或单服务器）才采纳，避免抖动；
+//  3. 发布协调器单协程：endpoint.json 原子写 → notify → on-change-cmd → DNS，
+//     失败指数退避重试，支持每 10min 对账重发与 POST /reconcile；
+//  4. 同一 socket 接收 隧道 客户端包，中继给本机 隧道核心（默认 127.0.0.1:500），
+//     回包按会话送回；会话数/每源 IP 数有上限，buffer 池复用；
+//  5. HTTP 状态接口（默认 :51831）：/healthz liveness、/readyz 功能健康、/status 详情；
+//  6. 运行配置热加载：/data/stun/config.json（STUN 服务器、推送、TXT），3s 轮询，无需重启。
 package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -16,6 +21,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -24,15 +30,19 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
+	"os/signal"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
+
+// Version 是组件版本号（/readyz、/status 对外暴露，healthd 据此判定部署版本）。
+const Version = "1.3.0"
 
 // ---------- STUN 常量 ----------
 const (
@@ -51,6 +61,8 @@ var (
 	stunServers      = flag.String("stun", "stun.miwifi.com:3478,stun.chat.bilibili.com:3478,stun.l.google.com:19302", "STUN 服务器，逗号分隔")
 	keepalive        = flag.Duration("keepalive", 15*time.Second, "STUN 保活间隔")
 	sessionTTL       = flag.Duration("session-ttl", 3*time.Minute, "中继会话空闲回收时间")
+	maxSessions      = flag.Int("max-sessions", 4096, "中继会话总数上限（超限丢弃并计数）")
+	maxSessionsPerIP = flag.Int("max-sessions-per-ip", 32, "每源 IP 中继会话上限（超限丢弃并计数）")
 	stateFile        = flag.String("state-file", "/data/stun/endpoint.json", "端点状态文件")
 	configFile       = flag.String("config-file", "/data/stun/config.json", "热加载配置文件")
 	httpAddr         = flag.String("http", ":51831", "状态 HTTP 接口地址（供管理页使用）")
@@ -65,6 +77,7 @@ var (
 	cfRecord         = flag.String("cf-record", "", "可选：TXT 记录名")
 	once             = flag.Bool("once", false, "只查询一次 STUN 并打印后退出（调试用）")
 	verbose          = flag.Bool("verbose", false, "打印每个中继包（调试用）")
+	requireEndpoint  = flag.Bool("require-endpoint", false, "强制要求公网端点：/readyz 在启动 5 分钟后仍无端点时判 failed（默认随 DNS 公告板 enabled 自动判定）")
 )
 
 // 实际监听地址：-listen 与 settings-file 决策后由内核分配的真实地址/端口。
@@ -165,19 +178,34 @@ type fileConfig struct {
 }
 
 var (
-	cfgMu         sync.RWMutex
-	activeServers []*net.UDPAddr
-	activeNotify  string
-	activeCF      fileConfig
-	activeV6      v6Config
-	activeTarget  string
-	cfgMtime      time.Time
+	cfgMu        sync.RWMutex
+	configLoadMu sync.Mutex // 串行化配置读取，避免多个 goroutine 同时加载
+	activeNotify string
+	activeCF     fileConfig
+	activeV6     v6Config
+	activeTarget string
+	cfgMtime     time.Time
 )
 
+// currentConfig 返回热加载配置快照（发布协调器/DNS 发布用）。
+func currentConfig() fileConfig {
+	cfgMu.RLock()
+	defer cfgMu.RUnlock()
+	return activeCF
+}
+
 func loadFileConfig(force bool) {
+	loadFileConfigEx(force, true)
+}
+
+// loadFileConfigEx 加载配置；publish 为 false 时只更新配置、不触发发布
+// （/publish-test 手动测试自定义值时要避免被后台发布覆盖）。
+func loadFileConfigEx(force, publish bool) {
 	if *configFile == "" {
 		return
 	}
+	configLoadMu.Lock()
+	defer configLoadMu.Unlock()
 	st, err := os.Stat(*configFile)
 	if err != nil {
 		return
@@ -194,23 +222,18 @@ func loadFileConfig(force bool) {
 	}
 	var fc fileConfig
 	if err := json.Unmarshal(b, &fc); err != nil {
-		log.Printf("config parse error: %v", err)
+		log.Printf("配置解析失败: %v", err)
 		return
 	}
 	// 兼容旧 Cloudflare 字段
 	if fc.DNS.Provider == "" && fc.CFToken != "" {
 		fc.DNS = dnsConfig{Enabled: true, Provider: "cloudflare", Record: fc.CFRecord, CFToken: fc.CFToken, CFZoneID: fc.CFZone}
 	}
-	var addrs []*net.UDPAddr
-	for _, s := range fc.StunServers {
-		if a, err := net.ResolveUDPAddr("udp", strings.TrimSpace(s)); err == nil {
-			addrs = append(addrs, a)
-		}
+	specs := fc.StunServers
+	if len(specs) == 0 {
+		specs = defaultServerSpecs()
 	}
 	cfgMu.Lock()
-	if len(addrs) > 0 {
-		activeServers = addrs
-	}
 	activeNotify = fc.NotifyURL
 	activeCF = fc
 	activeV6 = fc.V6
@@ -219,18 +242,23 @@ func loadFileConfig(force bool) {
 	}
 	cfgMtime = st.ModTime()
 	cfgMu.Unlock()
-	// 配置变更后清空 DNS 发布状态，等待下一次发布刷新
-	lastDNSErr.Store("")
-	lastDNSOK.Store("")
-	log.Printf("config reloaded: stunServers=%d notify=%t dnsProvider=%s dnsRecord=%s", len(addrs), fc.NotifyURL != "", fc.DNS.Provider, fc.DNS.Record)
+
+	// STUN 服务器配置交给解析器：直连公共 DNS 解析 + 过滤 + last-known-good 缓存。
+	serverRes.setSpecs(specs)
+	if !fc.DNS.Enabled {
+		// 关闭 DNS 公告板后清掉旧错误，避免 /readyz 一直 degraded。
+		lastDNSErr.Store("")
+	}
+	log.Printf("配置已热加载：stunServers=%d notify=%t dnsProvider=%s dnsRecord=%s",
+		len(specs), fc.NotifyURL != "", fc.DNS.Provider, fc.DNS.Record)
+	if publish {
+		// 配置热加载后主动发布一次（值没变也重发，覆盖对方丢失/过期的情况）。
+		requestPublish("配置热加载")
+	}
 }
 
 func currentServers() []*net.UDPAddr {
-	cfgMu.RLock()
-	defer cfgMu.RUnlock()
-	out := make([]*net.UDPAddr, len(activeServers))
-	copy(out, activeServers)
-	return out
+	return serverRes.currentAddrs()
 }
 
 // ---------- 端点与状态 ----------
@@ -243,49 +271,251 @@ type Endpoint struct {
 }
 
 var (
-	epMu       sync.Mutex
-	currentEP  *Endpoint
-	firstSeen  time.Time
-	stunOK     int64
-	lastStunOK time.Time
-	history    []Endpoint
-	relayPkts  int64
-	startedAt  = time.Now()
+	epMu            sync.Mutex
+	currentEP       *Endpoint
+	firstSeen       time.Time
+	stunOK          int64
+	lastStunOKNanos atomic.Int64 // lastStunOK 的 UnixNano（0=从未成功），避免数据竞争
+	history         []Endpoint
+	relayPkts       int64
+	startedAt       = time.Now()
 )
 
-func setEndpoint(ep Endpoint, first bool) {
-	epMu.Lock()
-	if currentEP != nil && currentEP.IP == ep.IP && currentEP.Port == ep.Port {
-		epMu.Unlock()
-		return
+// markStunOK 记录一次成功的 STUN 响应（原子写，读侧用 lastStunOKTime）。
+func markStunOK(at time.Time) {
+	lastStunOKNanos.Store(at.UnixNano())
+	atomic.AddInt64(&stunOK, 1)
+}
+
+// lastStunOKTime 返回最近一次 STUN 成功时间；从未成功返回零值。
+func lastStunOKTime() time.Time {
+	n := lastStunOKNanos.Load()
+	if n == 0 {
+		return time.Time{}
 	}
+	return time.Unix(0, n)
+}
+
+// adoptEndpoint 采纳稳定化投票确认后的端点：更新当前端点/历史并交给发布协调器。
+func adoptEndpoint(ep Endpoint) {
+	epMu.Lock()
 	old := ""
-	firstPublish := currentEP == nil
+	first := currentEP == nil
 	if currentEP != nil {
 		old = currentEP.Address
+		if old == ep.Address {
+			epMu.Unlock()
+			return
+		}
 	}
-	currentEP = &ep
-	if first || firstPublish {
+	if firstSeen.IsZero() {
 		firstSeen = ep.UpdatedAt
 	}
+	currentEP = &ep
 	history = append(history, ep)
 	if len(history) > 50 {
 		history = history[len(history)-50:]
 	}
 	epMu.Unlock()
 
-	if firstPublish {
-		log.Printf("ENDPOINT discovered: %s (source=%s)", ep.Address, ep.Source)
+	if first {
+		log.Printf("发现公网端点：%s（source=%s）", ep.Address, ep.Source)
 	} else {
-		log.Printf("ENDPOINT changed: %s -> %s (source=%s)", old, ep.Address, ep.Source)
+		log.Printf("端点变化：%s -> %s（source=%s）", old, ep.Address, ep.Source)
 	}
-	go publish(ep, old, firstPublish)
+	requestPublish("端点变化")
 }
 
 func getEndpoint() *Endpoint {
 	epMu.Lock()
 	defer epMu.Unlock()
 	return currentEP
+}
+
+// ---------- 端点稳定化投票 ----------
+//
+// 每轮 keepalive 向所有 STUN 服务器发同一个事务请求，把各服务器的回包记成
+// server → mapping 的票；一轮结束后取票数最多的候选 mapping。只有候选 mapping
+// 连续 2 轮一致（或本轮只有一个服务器回包）才采纳，避免 NAT 抖动/单服务器异常
+// 导致端点乱跳；两次变更发布之间至少间隔 5s。
+const endpointMinChangeInterval = 5 * time.Second
+
+// mappingVote 是跨轮的候选一致性状态机（纯逻辑，便于单测）。
+type mappingVote struct {
+	prevCandidate string
+	streak        int
+}
+
+// observe 记录一轮 server→mapping 结果，返回本轮候选 mapping 与是否达到采纳条件。
+func (v *mappingVote) observe(serverMappings map[string]string) (string, bool) {
+	if len(serverMappings) == 0 {
+		v.prevCandidate = ""
+		v.streak = 0
+		return "", false
+	}
+	candidate := majorityMapping(serverMappings)
+	if candidate == "" {
+		v.prevCandidate = ""
+		v.streak = 0
+		return "", false
+	}
+	if len(serverMappings) == 1 {
+		// 只有一个服务器有结果：本轮即可采纳（其它服务器可能被墙/超时）
+		v.prevCandidate = candidate
+		v.streak = 2
+		return candidate, true
+	}
+	if candidate == v.prevCandidate {
+		v.streak++
+	} else {
+		v.prevCandidate = candidate
+		v.streak = 1
+	}
+	return candidate, v.streak >= 2
+}
+
+// majorityMapping 返回票数最多的 mapping；没有绝对多数（平票）时返回空，
+// 表示本轮无法形成共识，避免两个服务器结果不一致时来回抖动。
+func majorityMapping(serverMappings map[string]string) string {
+	counts := make(map[string]int, len(serverMappings))
+	for _, m := range serverMappings {
+		counts[m]++
+	}
+	best, bestN := "", 0
+	for m, n := range counts {
+		if n > bestN || (n == bestN && m < best) {
+			best, bestN = m, n
+		}
+	}
+	if len(counts) > 1 && bestN*2 <= len(serverMappings) {
+		return ""
+	}
+	return best
+}
+
+// endpointFromMapping 把 "ip:port" / "[v6]:port" 形式的 mapping 转成 Endpoint。
+func endpointFromMapping(mapping string) (Endpoint, bool) {
+	host, portStr, err := net.SplitHostPort(mapping)
+	if err != nil {
+		return Endpoint{}, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return Endpoint{}, false
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil || ip.IsUnspecified() {
+		return Endpoint{}, false
+	}
+	return Endpoint{
+		IP:        ip.String(),
+		Port:      port,
+		Address:   net.JoinHostPort(ip.String(), strconv.Itoa(port)),
+		Source:    "stun",
+		UpdatedAt: time.Now(),
+	}, true
+}
+
+// endpointElection 维护本轮回包、投票状态与最小变更间隔。
+type endpointElection struct {
+	mu         sync.Mutex
+	round      int64
+	responses  map[string]string // server -> mapping（本轮）
+	vote       mappingVote
+	pending    string // 因最小间隔暂缓采纳的候选
+	lastAdopt  time.Time
+	zeroRounds int
+}
+
+var election = &endpointElection{responses: map[string]string{}}
+
+// startRound 结束上一轮并开始新一轮，返回新轮次 ID。
+func (e *endpointElection) startRound() int64 {
+	e.mu.Lock()
+	var adopted *Endpoint
+	if e.round > 0 {
+		adopted = e.finishRoundLocked(time.Now())
+	}
+	e.round++
+	id := e.round
+	e.responses = map[string]string{}
+	e.mu.Unlock()
+	if adopted != nil {
+		adoptEndpoint(*adopted)
+	}
+	return id
+}
+
+// addResponse 记录某个服务器在本轮的回包 mapping；迟到的旧轮次回包直接忽略。
+func (e *endpointElection) addResponse(roundID int64, server, mapping string) {
+	if mapping == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if roundID != e.round {
+		return
+	}
+	e.responses[server] = mapping
+}
+
+// finishRoundLocked 结算上一轮：投票 → 判定采纳条件 → 受最小变更间隔约束。
+func (e *endpointElection) finishRoundLocked(now time.Time) *Endpoint {
+	if len(e.responses) == 0 {
+		e.zeroRounds++
+		return nil
+	}
+	e.zeroRounds = 0
+	candidate, stable := e.vote.observe(e.responses)
+	if !stable || candidate == "" {
+		return nil
+	}
+	ep, ok := endpointFromMapping(candidate)
+	if !ok {
+		return nil
+	}
+	if cur := getEndpoint(); cur != nil && cur.Address == ep.Address {
+		e.pending = ""
+		return nil
+	}
+	if now.Sub(e.lastAdopt) < endpointMinChangeInterval {
+		// 变更太频繁：先记下候选，等最小间隔后再采纳
+		e.pending = candidate
+		return nil
+	}
+	e.lastAdopt = now
+	e.pending = ""
+	return &ep
+}
+
+// flushPending 应用排队等待最小发布间隔的候选端点（每秒调用一次）。
+func (e *endpointElection) flushPending() {
+	e.mu.Lock()
+	if e.pending == "" || time.Since(e.lastAdopt) < endpointMinChangeInterval {
+		e.mu.Unlock()
+		return
+	}
+	candidate := e.pending
+	e.pending = ""
+	e.lastAdopt = time.Now()
+	e.mu.Unlock()
+	if ep, ok := endpointFromMapping(candidate); ok {
+		adoptEndpoint(ep)
+	}
+}
+
+// consecutiveZeroRounds 返回连续零响应轮数（用于触发强制重解析）。
+func (e *endpointElection) consecutiveZeroRounds() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.zeroRounds
+}
+
+// resetZeroRounds 清零零响应计数（触发重解析后调用，避免每轮都触发）。
+func (e *endpointElection) resetZeroRounds() {
+	e.mu.Lock()
+	e.zeroRounds = 0
+	e.mu.Unlock()
 }
 
 // ---------- STUN 报文 ----------
@@ -315,6 +545,9 @@ func stunTxID(b []byte) string {
 	return hex.EncodeToString(b[8:20])
 }
 
+// parseMapped 解析 Binding 响应里的 MAPPED-ADDRESS / XOR-MAPPED-ADDRESS
+// （RFC 5389），同时支持 IPv4（family=0x01）与 IPv6（family=0x02，
+// IPv6 地址按 magic cookie + 12 字节 transaction ID 做 16 字节 XOR）。
 func parseMapped(b []byte) (net.IP, int, bool) {
 	if len(b) < 20 {
 		return nil, 0, false
@@ -327,6 +560,9 @@ func parseMapped(b []byte) (net.IP, int, bool) {
 	if end > len(b) {
 		end = len(b)
 	}
+	magic := make([]byte, 4)
+	binary.BigEndian.PutUint32(magic, stunMagicCookie)
+	txID := b[8:20]
 	for pos+4 <= end {
 		atype := binary.BigEndian.Uint16(b[pos : pos+2])
 		alen := int(binary.BigEndian.Uint16(b[pos+2 : pos+4]))
@@ -334,26 +570,53 @@ func parseMapped(b []byte) (net.IP, int, bool) {
 			break
 		}
 		val := b[pos+4 : pos+4+alen]
-		if (atype == attrXorMapped || atype == attrMappedAddr) && len(val) >= 8 {
-			family := val[1]
-			port := int(binary.BigEndian.Uint16(val[2:4]))
-			if family == 0x01 {
-				ip := net.IP(append([]byte{}, val[4:8]...))
-				if atype == attrXorMapped {
-					port ^= int(stunMagicCookie >> 16)
-					xor := make([]byte, 4)
-					binary.BigEndian.PutUint32(xor, stunMagicCookie)
-					for i := 0; i < 4; i++ {
-						ip[i] ^= xor[i]
-					}
-				}
+		if atype == attrXorMapped || atype == attrMappedAddr {
+			if ip, port, ok := parseMappedAttr(atype, val, magic, txID); ok {
 				return ip, port, true
 			}
 		}
 		pos += 4 + alen
-		if alen%4 != 0 {
-			pos += 4 - alen%4
+		if pad := alen % 4; pad != 0 { // STUN 属性按 4 字节对齐
+			pos += 4 - pad
 		}
+	}
+	return nil, 0, false
+}
+
+// parseMappedAttr 解析单个地址属性；magic 是 4 字节 magic cookie，txID 是 12 字节事务 ID。
+func parseMappedAttr(atype uint16, val, magic, txID []byte) (net.IP, int, bool) {
+	if len(val) < 8 {
+		return nil, 0, false
+	}
+	family := val[1]
+	port := int(binary.BigEndian.Uint16(val[2:4]))
+	switch family {
+	case 0x01: // IPv4
+		ip := net.IP(append([]byte(nil), val[4:8]...))
+		if atype == attrXorMapped {
+			port ^= int(stunMagicCookie >> 16)
+			for i := 0; i < 4; i++ {
+				ip[i] ^= magic[i]
+			}
+		}
+		return ip, port, true
+	case 0x02: // IPv6
+		if len(val) < 20 {
+			return nil, 0, false
+		}
+		ip := net.IP(append([]byte(nil), val[4:20]...))
+		if atype == attrXorMapped {
+			port ^= int(stunMagicCookie >> 16)
+			key := make([]byte, 16)
+			copy(key[0:4], magic)
+			if len(txID) >= 12 {
+				copy(key[4:16], txID[:12])
+			}
+			for i := 0; i < 16; i++ {
+				ip[i] ^= key[i]
+			}
+		}
+		return ip, port, true
 	}
 	return nil, 0, false
 }
@@ -382,8 +645,23 @@ type relaySessionView struct {
 }
 
 var (
-	sessMu   sync.Mutex
-	sessions = map[string]*session{}
+	sessMu    sync.Mutex
+	sessions  = map[string]*session{}
+	sessPerIP = map[string]int{} // 源 IP -> 会话数（中继防护用）
+
+	relayDropTotal int64 // 超过全局会话上限丢弃的包数
+	relayDropPerIP int64 // 超过每源 IP 上限丢弃的包数
+
+	// relayBufPool 复用 64KB 收包 buffer，避免每个 UDP 包一次堆分配。
+	relayBufPool = sync.Pool{New: func() interface{} {
+		b := make([]byte, 65535)
+		return &b
+	}}
+)
+
+var (
+	errRelaySessionLimit = errors.New("中继会话总数超限")
+	errRelayPerIPLimit   = errors.New("每源 IP 中继会话数超限")
 )
 
 func snapshotRelaySessions() []relaySessionView {
@@ -414,19 +692,29 @@ func relaySessionCount() int {
 	return len(sessions)
 }
 
-func relayLoop(conn *net.UDPConn, target *net.UDPAddr) {
-	_ = target
-	buf := make([]byte, 65535)
+func relayLoop(conn *net.UDPConn) {
+	readErrs := 0
 	for {
+		bufp := relayBufPool.Get().(*[]byte)
+		buf := *bufp
 		n, from, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			log.Printf("read error: %v", err)
+			relayBufPool.Put(bufp)
+			readErrs++
+			if readErrs >= 5 {
+				socketOK.Store(false)
+			}
+			log.Printf("中继 socket 读取失败：%v", err)
+			// 读错误不能紧循环空转，稍等再试；socket 关闭时由进程退出兜底。
+			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
+		readErrs = 0
+		socketOK.Store(true)
+		pkt := buf[:n]
 		if isSTUN(pkt) {
-			handleSTUN(pkt)
+			handleSTUN(pkt, from)
+			relayBufPool.Put(bufp)
 			continue
 		}
 		atomic.AddInt64(&relayPkts, 1)
@@ -434,16 +722,19 @@ func relayLoop(conn *net.UDPConn, target *net.UDPAddr) {
 		tgt := currentTarget()
 		if tgt == nil {
 			recordProbe(rec)
+			relayBufPool.Put(bufp)
 			continue
 		}
-		s, created, err := sessionFor(conn, from, tgt)
-		if err != nil || s == nil {
-			if *verbose && err != nil {
-				log.Printf("dial target: %v", err)
+		s, created, serr := sessionFor(conn, from, tgt)
+		if serr != nil || s == nil {
+			if serr != nil && *verbose &&
+				!errors.Is(serr, errRelaySessionLimit) && !errors.Is(serr, errRelayPerIPLimit) {
+				log.Printf("连接隧道目标失败：%v", serr)
 			}
 			rec.Forwarded = false
 			rec.Target = tgt.String()
 			recordProbe(rec)
+			relayBufPool.Put(bufp)
 			continue
 		}
 		if !created {
@@ -456,48 +747,102 @@ func relayLoop(conn *net.UDPConn, target *net.UDPAddr) {
 		rec.Target = tgt.String()
 		recordProbe(rec)
 		if *verbose && created {
-			log.Printf("relay session created: %s -> %s", from, tgt)
+			log.Printf("中继会话已建立：%s -> %s", from, tgt)
 		}
+		relayBufPool.Put(bufp)
 	}
 }
 
 // sessionFor 取客户端已有会话，没有（或目标变了）就新建一条；返回是否新建。
+// 全局会话数与每源 IP 会话数都有上限，超限丢弃并计数，防止被刷爆 fd。
 func sessionFor(conn *net.UDPConn, client *net.UDPAddr, tgt *net.UDPAddr) (*session, bool, error) {
 	key := client.String()
 	target := tgt.String()
+	ipKey := client.IP.String()
 
 	sessMu.Lock()
-	if s := sessions[key]; s != nil {
-		if s.target == target {
-			s.lastSeen = time.Now()
-			sessMu.Unlock()
-			return s, false, nil
-		}
-		delete(sessions, key)
+	if s := sessions[key]; s != nil && s.target == target {
+		s.lastSeen = time.Now()
 		sessMu.Unlock()
-		_ = s.upstream.Close()
-	} else {
-		sessMu.Unlock()
+		return s, false, nil
 	}
+	var old *session
+	if s := sessions[key]; s != nil {
+		old = s
+		delete(sessions, key)
+		sessReleaseIPLocked(ipKey)
+	}
+	if len(sessions) >= *maxSessions {
+		sessMu.Unlock()
+		if old != nil {
+			_ = old.upstream.Close()
+		}
+		atomic.AddInt64(&relayDropTotal, 1)
+		return nil, false, errRelaySessionLimit
+	}
+	if sessPerIP[ipKey] >= *maxSessionsPerIP {
+		sessMu.Unlock()
+		if old != nil {
+			_ = old.upstream.Close()
+		}
+		atomic.AddInt64(&relayDropPerIP, 1)
+		return nil, false, errRelayPerIPLimit
+	}
+	sessMu.Unlock()
 
 	up, err := net.DialUDP("udp", nil, tgt)
 	if err != nil {
+		if old != nil {
+			_ = old.upstream.Close()
+		}
 		return nil, false, err
 	}
+	_ = up.SetReadBuffer(1 << 20)
+	_ = up.SetWriteBuffer(1 << 20)
 	s := &session{upstream: up, target: target, lastSeen: time.Now()}
+
 	sessMu.Lock()
+	if existing := sessions[key]; existing != nil {
+		// 正常单 goroutine 读不会走到这里；并发下已有会话则复用之。
+		sessMu.Unlock()
+		_ = up.Close()
+		if old != nil {
+			_ = old.upstream.Close()
+		}
+		return existing, false, nil
+	}
 	sessions[key] = s
+	sessPerIP[ipKey]++
 	sessMu.Unlock()
+
+	if old != nil {
+		_ = old.upstream.Close()
+	}
 	go upstreamReader(conn, client, s)
 	return s, true, nil
 }
 
+// sessReleaseIPLocked 递减源 IP 会话计数（调用方必须持有 sessMu）。
+func sessReleaseIPLocked(ipKey string) {
+	if ipKey == "" {
+		return
+	}
+	if n := sessPerIP[ipKey]; n > 1 {
+		sessPerIP[ipKey] = n - 1
+	} else {
+		delete(sessPerIP, ipKey)
+	}
+}
+
 func upstreamReader(conn *net.UDPConn, client *net.UDPAddr, s *session) {
-	buf := make([]byte, 65535)
+	ipKey := client.IP.String()
 	for {
+		bufp := relayBufPool.Get().(*[]byte)
+		buf := *bufp
 		_ = s.upstream.SetReadDeadline(time.Now().Add(30 * time.Second))
 		n, err := s.upstream.Read(buf)
 		if err != nil {
+			relayBufPool.Put(bufp)
 			// 读超时不一定代表会话死亡（可能只是暂时没有回包），
 			// 只有客户端也长时间没有发包才回收，避免频繁重建源端口。
 			sessMu.Lock()
@@ -511,12 +856,13 @@ func upstreamReader(conn *net.UDPConn, client *net.UDPAddr, s *session) {
 			}
 			if idle > *sessionTTL {
 				delete(sessions, client.String())
+				sessReleaseIPLocked(ipKey)
 			}
 			sessMu.Unlock()
 			if idle > *sessionTTL {
 				_ = s.upstream.Close()
 				if *verbose {
-					log.Printf("session closed (%s), active=%d", client, relaySessionCount())
+					log.Printf("中继会话已回收（%s），当前活跃 %d", client, relaySessionCount())
 				}
 				return
 			}
@@ -526,22 +872,29 @@ func upstreamReader(conn *net.UDPConn, client *net.UDPAddr, s *session) {
 		s.lastSeen = time.Now()
 		sessMu.Unlock()
 		_, _ = conn.WriteToUDP(buf[:n], client)
+		relayBufPool.Put(bufp)
 	}
 }
 
 // ---------- STUN 保活 ----------
 var (
 	stunMu    sync.Mutex
-	pendingTx = map[string]time.Time{}
+	pendingTx = map[string]pendingSTUN{}
 )
 
-func handleSTUN(pkt []byte) {
+// pendingSTUN 记录一次 STUN 事务所属的轮次，回包按轮次归档参与投票。
+type pendingSTUN struct {
+	roundID int64
+	sentAt  time.Time
+}
+
+func handleSTUN(pkt []byte, from *net.UDPAddr) {
 	tx := stunTxID(pkt)
 	if tx == "" {
 		return
 	}
 	stunMu.Lock()
-	_, ok := pendingTx[tx]
+	pending, ok := pendingTx[tx]
 	if ok {
 		delete(pendingTx, tx)
 	}
@@ -550,102 +903,64 @@ func handleSTUN(pkt []byte) {
 		return
 	}
 	ip, port, ok := parseMapped(pkt)
-	if !ok || ip == nil || ip.IsUnspecified() {
+	if !ok || ip == nil || ip.IsUnspecified() || port <= 0 {
 		return
 	}
-	atomic.AddInt64(&stunOK, 1)
-	lastStunOK = time.Now()
-	setEndpoint(Endpoint{
-		IP: ip.String(), Port: port,
-		Address:   net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)),
-		Source:    "stun",
-		UpdatedAt: time.Now(),
-	}, getEndpoint() == nil)
+	markStunOK(time.Now())
+	server := ""
+	if from != nil {
+		server = from.String()
+	}
+	// 记录 server→mapping 票，由每轮结束时的稳定化投票决定是否采纳。
+	election.addResponse(pending.roundID, server, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 }
 
+// stunLoop 每 keepalive 发一轮 Binding 请求：开新轮 → 结算上一轮投票 →
+// 连续零响应时强制重解析服务器地址；同时每秒处理一次最小变更间隔的待采纳端点。
 func stunLoop(conn *net.UDPConn) {
-	sendAll := func() {
+	sendRound := func() {
+		roundID := election.startRound()
+		if election.consecutiveZeroRounds() >= 4 {
+			log.Printf("连续 4 轮 STUN 无响应，强制重新解析 STUN 服务器地址")
+			election.resetZeroRounds()
+			serverRes.forceResolve()
+		}
 		tx := newTransactionID()
 		req := buildBindingRequest(tx)
+		now := time.Now()
 		stunMu.Lock()
-		pendingTx[hex.EncodeToString(tx)] = time.Now()
-		stunMu.Unlock()
-		for _, srv := range currentServers() {
-			_, _ = conn.WriteToUDP(req, srv)
-		}
-		stunMu.Lock()
-		for k, t := range pendingTx {
-			if time.Since(t) > 5*time.Second {
+		pendingTx[hex.EncodeToString(tx)] = pendingSTUN{roundID: roundID, sentAt: now}
+		// 清理超时事务，避免 map 无限增长（正常回包会即时删除）
+		for k, p := range pendingTx {
+			if now.Sub(p.sentAt) > 5*time.Second {
 				delete(pendingTx, k)
 			}
 		}
 		stunMu.Unlock()
+		for _, srv := range currentServers() {
+			_, _ = conn.WriteToUDP(req, srv)
+		}
 	}
-	sendAll()
+	sendRound()
 	ticker := time.NewTicker(*keepalive)
 	defer ticker.Stop()
-	for range ticker.C {
-		loadFileConfig(false)
-		sendAll()
+	flush := time.NewTicker(1 * time.Second)
+	defer flush.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			loadFileConfig(false)
+			sendRound()
+		case <-flush.C:
+			election.flushPending()
+		}
 	}
 }
 
 // ---------- 发布 ----------
-type publishPayload struct {
-	Type      string    `json:"type"`
-	V4        string    `json:"v4,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Source    string    `json:"source"`
-}
-
-func publish(ep Endpoint, old string, first bool) {
-	payload := publishPayload{Type: "endpoint", V4: ep.Address, UpdatedAt: ep.UpdatedAt, Source: ep.Source}
-	if *stateFile != "" {
-		_ = os.MkdirAll(dirOf(*stateFile), 0o755)
-		b, _ := json.MarshalIndent(payload, "", "  ")
-		tmp := *stateFile + ".tmp"
-		if err := os.WriteFile(tmp, b, 0o644); err == nil {
-			_ = os.Rename(tmp, *stateFile)
-		}
-	}
-	cfgMu.RLock()
-	notify := *notifyURL
-	if activeNotify != "" {
-		notify = activeNotify
-	}
-	cf := activeCF
-	cfgMu.RUnlock()
-	if notify != "" {
-		body := fmt.Sprintf("隧道端点已更新\nv4=%s\n时间=%s", ep.Address, ep.UpdatedAt.Format(time.RFC3339))
-		req, err := http.NewRequest("POST", notify, strings.NewReader(body))
-		if err == nil {
-			req.Header.Set("Title", "Homing endpoint changed")
-			req.Header.Set("Tags", "homing")
-			if resp, err := http.DefaultClient.Do(req); err == nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-			}
-		}
-	}
-	if *onChangeCmd != "" {
-		cmd := exec.Command("/bin/sh", "-c", *onChangeCmd)
-		cmd.Env = append(os.Environ(), "STUN_IP="+ep.IP, fmt.Sprintf("STUN_PORT=%d", ep.Port), "STUN_ENDPOINT="+ep.Address)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			log.Printf("on-change cmd failed: %v (%s)", err, strings.TrimSpace(string(out)))
-		}
-	}
-	if cf.DNS.Enabled && cf.DNS.Provider != "" && cf.DNS.Record != "" {
-		if err := publishDNS(cf.DNS, ep.Address); err != nil {
-			log.Printf("dns publish failed (%s %s): %v", cf.DNS.Provider, cf.DNS.Record, err)
-			lastDNSErr.Store(err.Error())
-		} else {
-			lastDNSErr.Store("")
-			lastDNSOK.Store(time.Now().Format(time.RFC3339))
-			log.Printf("dns publish ok (%s %s = %s)", cf.DNS.Provider, cf.DNS.Record, recordValue(cf.DNS, ep.Address))
-		}
-	}
-}
-
+//
+// 发布流程（endpoint.json → notify → on-change-cmd → DNS）由 publish.go 的单协程
+// 协调器串行执行；这里只保留 DNS 发布结果快照，兼容 /status 旧字段（管理端在用）。
 var (
 	lastDNSOK  atomic.Value
 	lastDNSErr atomic.Value
@@ -769,10 +1084,15 @@ func currentV6() (addr string, port int, endpoint string) {
 	return addr, port, "[" + addr + "]:" + strconv.Itoa(port)
 }
 
-func recordValue(d dnsConfig, endpoint string) string {
+// recordValue 按模板生成 DNS 记录内容；ts 用「发布时刻」，保证重试时的值
+// 和时间戳一致（不会出现旧值配新时间）。
+func recordValue(d dnsConfig, endpoint string, ts time.Time) string {
 	tpl := d.ValueTpl
 	if tpl == "" {
 		tpl = "v1;v4={{endpoint}};ts={{ts}}"
+	}
+	if ts.IsZero() {
+		ts = time.Now()
 	}
 	host, port := endpoint, ""
 	if i := strings.LastIndex(endpoint, ":"); i > 0 {
@@ -787,23 +1107,24 @@ func recordValue(d dnsConfig, endpoint string) string {
 	tpl = strings.ReplaceAll(tpl, "{{v6endpoint}}", v6ep)
 	tpl = strings.ReplaceAll(tpl, "{{v6addr}}", v6addr)
 	tpl = strings.ReplaceAll(tpl, "{{v6port}}", strconv.Itoa(v6port))
-	tpl = strings.ReplaceAll(tpl, "{{ts}}", strconv.FormatInt(time.Now().Unix(), 10))
+	tpl = strings.ReplaceAll(tpl, "{{ts}}", strconv.FormatInt(ts.Unix(), 10))
 	return tpl
 }
 
-func publishDNS(d dnsConfig, endpoint string) error {
-	value := recordValue(d, endpoint)
+// publishDNS 发布 DNS 公告板；ctx 由发布协调器控制 10s 超时。
+func publishDNS(ctx context.Context, d dnsConfig, endpoint string, ts time.Time) error {
+	value := recordValue(d, endpoint, ts)
 	switch d.Provider {
 	case "cloudflare":
-		return publishCloudflare(d, value)
+		return publishCloudflare(ctx, d, value)
 	case "aliyun":
-		return publishAliyun(d, value)
+		return publishAliyun(ctx, d, value)
 	case "dnspod":
-		return publishDNSPod(d, value)
+		return publishDNSPod(ctx, d, value)
 	case "custom":
-		return publishCustom(d, endpoint, value)
+		return publishCustom(ctx, d, endpoint, value, ts)
 	default:
-		return fmt.Errorf("unknown provider %q", d.Provider)
+		return fmt.Errorf("未知的 DNS provider %q", d.Provider)
 	}
 }
 
@@ -815,15 +1136,17 @@ func subDomain(record, domain string) string {
 	return strings.TrimSuffix(r, ".")
 }
 
-func httpJSON(req *http.Request, out interface{}) error {
-	resp, err := http.DefaultClient.Do(req)
+// httpJSON 用带超时的 dnsHTTPClient 发请求（禁止 DefaultClient）。
+func httpJSON(ctx context.Context, req *http.Request, out interface{}) error {
+	req = req.WithContext(ctx)
+	resp, err := dnsHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("status %d: %s", resp.StatusCode, truncate(string(b), 200))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(b), 200))
 	}
 	if out != nil {
 		return json.Unmarshal(b, out)
@@ -853,21 +1176,24 @@ func autoCreate(d dnsConfig) bool {
 	return *d.AutoCreate
 }
 
-func cfDo(method, url, token string, body interface{}, out interface{}) error {
+func cfDo(ctx context.Context, method, url, token string, body interface{}, out interface{}) error {
 	var rd io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
 		rd = bytes.NewReader(b)
 	}
-	req, _ := http.NewRequest(method, url, rd)
+	req, err := http.NewRequest(method, url, rd)
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	return httpJSON(req, out)
+	return httpJSON(ctx, req, out)
 }
 
-func publishCloudflare(d dnsConfig, value string) error {
+func publishCloudflare(ctx context.Context, d dnsConfig, value string) error {
 	zone := d.CFZoneID
 	if zone == "" {
 		if d.Domain == "" {
@@ -880,7 +1206,7 @@ func publishCloudflare(d dnsConfig, value string) error {
 			} `json:"result"`
 		}
 		u := "https://api.cloudflare.com/client/v4/zones?name=" + url.QueryEscape(d.Domain)
-		if err := cfDo("GET", u, d.CFToken, nil, &zr); err != nil {
+		if err := cfDo(ctx, "GET", u, d.CFToken, nil, &zr); err != nil {
 			return fmt.Errorf("查询 zone 失败: %w", err)
 		}
 		if !zr.Success || len(zr.Result) == 0 {
@@ -896,7 +1222,7 @@ func publishCloudflare(d dnsConfig, value string) error {
 		Result  []cfDNSRecord `json:"result"`
 	}
 	u := base + "?type=TXT&name=" + url.QueryEscape(d.Record) + "&per_page=50"
-	if err := cfDo("GET", u, d.CFToken, nil, &list); err != nil {
+	if err := cfDo(ctx, "GET", u, d.CFToken, nil, &list); err != nil {
 		return fmt.Errorf("查询 TXT 记录失败: %w", err)
 	}
 	if !list.Success {
@@ -910,14 +1236,14 @@ func publishCloudflare(d dnsConfig, value string) error {
 		} `json:"errors"`
 	}
 	if len(list.Result) > 0 {
-		if err := cfDo("PUT", base+"/"+list.Result[0].ID, d.CFToken, body, &out); err != nil {
+		if err := cfDo(ctx, "PUT", base+"/"+list.Result[0].ID, d.CFToken, body, &out); err != nil {
 			return fmt.Errorf("更新 TXT 记录失败: %w", err)
 		}
 	} else {
 		if !autoCreate(d) {
 			return fmt.Errorf("TXT 记录 %s 不存在，且未开启自动创建", d.Record)
 		}
-		if err := cfDo("POST", base, d.CFToken, body, &out); err != nil {
+		if err := cfDo(ctx, "POST", base, d.CFToken, body, &out); err != nil {
 			return fmt.Errorf("创建 TXT 记录失败: %w", err)
 		}
 	}
@@ -925,7 +1251,7 @@ func publishCloudflare(d dnsConfig, value string) error {
 		if len(out.Errors) > 0 {
 			return fmt.Errorf("cloudflare: %s", out.Errors[0].Message)
 		}
-		return fmt.Errorf("cloudflare: unknown error")
+		return fmt.Errorf("cloudflare: 未知错误")
 	}
 	return nil
 }
@@ -957,7 +1283,7 @@ func aliSignedURL(params map[string]string, secret string) string {
 	return "https://alidns.aliyuncs.com/?" + canonical + "&Signature=" + aliEncode(sig)
 }
 
-func aliyunCall(d dnsConfig, action string, extra map[string]string) ([]byte, error) {
+func aliyunCall(ctx context.Context, d dnsConfig, action string, extra map[string]string) ([]byte, error) {
 	params := map[string]string{
 		"AccessKeyId":      d.AliKeyID,
 		"Action":           action,
@@ -971,25 +1297,29 @@ func aliyunCall(d dnsConfig, action string, extra map[string]string) ([]byte, er
 	for k, v := range extra {
 		params[k] = v
 	}
-	req, _ := http.NewRequest("GET", aliSignedURL(params, d.AliSecret), nil)
-	resp, err := http.DefaultClient.Do(req)
+	req, err := http.NewRequest("GET", aliSignedURL(params, d.AliSecret), nil)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	req = req.WithContext(ctx)
+	resp, err := dnsHTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("aliyun %s status %d: %s", action, resp.StatusCode, truncate(string(b), 200))
+		return nil, fmt.Errorf("aliyun %s HTTP %d: %s", action, resp.StatusCode, truncate(string(b), 200))
 	}
 	return b, nil
 }
 
-func publishAliyun(d dnsConfig, value string) error {
+func publishAliyun(ctx context.Context, d dnsConfig, value string) error {
 	if d.Domain == "" {
 		return fmt.Errorf("阿里云需要 Domain（如 example.com）")
 	}
 	rr := subDomain(d.Record, d.Domain)
-	b, err := aliyunCall(d, "DescribeDomainRecords", map[string]string{
+	b, err := aliyunCall(ctx, d, "DescribeDomainRecords", map[string]string{
 		"DomainName": d.Domain, "RRKeyWord": rr, "Type": "TXT", "PageSize": "50",
 	})
 	if err != nil {
@@ -1018,19 +1348,19 @@ func publishAliyun(d dnsConfig, value string) error {
 		if !autoCreate(d) {
 			return fmt.Errorf("阿里云未找到 TXT 记录 %s，且未开启自动创建", d.Record)
 		}
-		_, err := aliyunCall(d, "AddDomainRecord", map[string]string{
+		_, err := aliyunCall(ctx, d, "AddDomainRecord", map[string]string{
 			"DomainName": d.Domain, "RR": rr, "Type": "TXT", "Value": value, "TTL": "600",
 		})
 		return err
 	}
-	_, err = aliyunCall(d, "UpdateDomainRecord", map[string]string{
+	_, err = aliyunCall(ctx, d, "UpdateDomainRecord", map[string]string{
 		"RecordId": recordID, "RR": rr, "Type": "TXT", "Value": value, "TTL": "600",
 	})
 	return err
 }
 
 // ---------- 腾讯云 DNSPod ----------
-func publishDNSPod(d dnsConfig, value string) error {
+func publishDNSPod(ctx context.Context, d dnsConfig, value string) error {
 	if d.Domain == "" {
 		return fmt.Errorf("DNSPod 需要 Domain（如 example.com）")
 	}
@@ -1055,7 +1385,7 @@ func publishDNSPod(d dnsConfig, value string) error {
 			Type string `json:"type"`
 		} `json:"records"`
 	}
-	if err := httpJSON(req, &list); err != nil {
+	if err := httpJSON(ctx, req, &list); err != nil {
 		return err
 	}
 	if list.Status.Code != "1" {
@@ -1089,7 +1419,7 @@ func publishDNSPod(d dnsConfig, value string) error {
 				Message string `json:"message"`
 			} `json:"status"`
 		}
-		if err := httpJSON(creq, &cout); err != nil {
+		if err := httpJSON(ctx, creq, &cout); err != nil {
 			return err
 		}
 		if cout.Status.Code != "1" {
@@ -1115,7 +1445,7 @@ func publishDNSPod(d dnsConfig, value string) error {
 			Message string `json:"message"`
 		} `json:"status"`
 	}
-	if err := httpJSON(req2, &out); err != nil {
+	if err := httpJSON(ctx, req2, &out); err != nil {
 		return err
 	}
 	if out.Status.Code != "1" {
@@ -1125,7 +1455,10 @@ func publishDNSPod(d dnsConfig, value string) error {
 }
 
 // ---------- 自定义 Webhook 模板 ----------
-func renderTpl(tpl string, d dnsConfig, endpoint, value string) string {
+func renderTpl(tpl string, d dnsConfig, endpoint, value string, ts time.Time) string {
+	if ts.IsZero() {
+		ts = time.Now()
+	}
 	host, port := endpoint, ""
 	if i := strings.LastIndex(endpoint, ":"); i > 0 {
 		host, port = endpoint[:i], endpoint[i+1:]
@@ -1133,12 +1466,12 @@ func renderTpl(tpl string, d dnsConfig, endpoint, value string) string {
 	r := strings.NewReplacer(
 		"{{endpoint}}", endpoint, "{{ip}}", host, "{{port}}", port,
 		"{{record}}", d.Record, "{{domain}}", d.Domain, "{{value}}", value,
-		"{{ts}}", strconv.FormatInt(time.Now().Unix(), 10),
+		"{{ts}}", strconv.FormatInt(ts.Unix(), 10),
 	)
 	return r.Replace(tpl)
 }
 
-func publishCustom(d dnsConfig, endpoint, value string) error {
+func publishCustom(ctx context.Context, d dnsConfig, endpoint, value string, ts time.Time) error {
 	if d.CustomURL == "" {
 		return fmt.Errorf("自定义 Webhook 需要 URL")
 	}
@@ -1146,14 +1479,14 @@ func publishCustom(d dnsConfig, endpoint, value string) error {
 	if method == "" {
 		method = "POST"
 	}
-	body := renderTpl(d.CustomBody, d, endpoint, value)
-	req, err := http.NewRequest(method, renderTpl(d.CustomURL, d, endpoint, value), strings.NewReader(body))
+	body := renderTpl(d.CustomBody, d, endpoint, value, ts)
+	req, err := http.NewRequest(method, renderTpl(d.CustomURL, d, endpoint, value, ts), strings.NewReader(body))
 	if err != nil {
 		return err
 	}
 	if d.CustomHeaders != "" {
 		var headers map[string]string
-		if json.Unmarshal([]byte(renderTpl(d.CustomHeaders, d, endpoint, value)), &headers) == nil {
+		if json.Unmarshal([]byte(renderTpl(d.CustomHeaders, d, endpoint, value, ts)), &headers) == nil {
 			for k, v := range headers {
 				req.Header.Set(k, v)
 			}
@@ -1162,14 +1495,15 @@ func publishCustom(d dnsConfig, endpoint, value string) error {
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := http.DefaultClient.Do(req)
+	req = req.WithContext(ctx)
+	resp, err := dnsHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("webhook status %d: %s", resp.StatusCode, truncate(string(b), 200))
+		return fmt.Errorf("webhook HTTP %d: %s", resp.StatusCode, truncate(string(b), 200))
 	}
 	return nil
 }
@@ -1184,10 +1518,15 @@ func dirOf(p string) string {
 
 // ---------- 状态 HTTP 接口 ----------
 type statusResp struct {
+	Version          string             `json:"version"`
 	Listen           string             `json:"listen"`    // 实际本地监听地址，如 0.0.0.0:49262
 	LocalPort        int                `json:"localPort"` // 实际本地监听端口（随机端口时由内核分配）
+	SocketOK         bool               `json:"socketOk"`
 	Target           string             `json:"target"`
 	Servers          []string           `json:"servers"`
+	ServerResolveErr string             `json:"serverResolveErr,omitempty"`
+	ServerResolvedAt string             `json:"serverResolvedAt,omitempty"`
+	DNSServers       []string           `json:"dnsServers,omitempty"`
 	Current          *Endpoint          `json:"current"`
 	FirstSeen        *time.Time         `json:"firstSeen"`
 	LastStunOK       string             `json:"lastStunOk"`
@@ -1195,6 +1534,8 @@ type statusResp struct {
 	MappingChanges   []Endpoint         `json:"mappingChanges"`
 	RelaySessions    int                `json:"relaySessions"`
 	RelayPackets     int64              `json:"relayPackets"`
+	RelayDropTotal   int64              `json:"relayDropTotalCount"`
+	RelayDropPerIP   int64              `json:"relayDropPerIpCount"`
 	RelaySessionList []relaySessionView `json:"relaySessionList"`
 	Goroutines       int                `json:"goroutines"`
 	UptimeSeconds    int64              `json:"uptimeSeconds"`
@@ -1204,6 +1545,13 @@ type statusResp struct {
 	V6Address    string   `json:"v6Address"`
 	V6Endpoint   string   `json:"v6Endpoint"`
 	V6Candidates []v6Cand `json:"v6Candidates"`
+
+	// 发布协调器状态（1.3.0 自愈：管理端/healthd 据此判定发布是否落后）
+	LastPublish        string `json:"lastPublish"`
+	LastPublishedValue string `json:"lastPublishedValue"`
+	LastPublishError   string `json:"lastPublishError"`
+	PublishRetries     int    `json:"publishRetries"`
+	PublishRetrying    bool   `json:"publishRetrying"`
 
 	DNSEnabled  bool   `json:"dnsEnabled"`
 	DNSProvider string `json:"dnsProvider"`
@@ -1237,46 +1585,69 @@ func statusHandler(w http.ResponseWriter, r *http.Request) {
 	hist := make([]Endpoint, len(history))
 	copy(hist, history)
 	epMu.Unlock()
-	nSess := relaySessionCount()
+
 	var servers []string
 	for _, s := range currentServers() {
 		servers = append(servers, s.String())
 	}
 	lsk := ""
-	if !lastStunOK.IsZero() {
-		lsk = lastStunOK.Format(time.RFC3339)
+	if t := lastStunOKTime(); !t.IsZero() {
+		lsk = t.Format(time.RFC3339)
 	}
 	cfgMu.RLock()
 	dcfg := activeCF.DNS
+	v6c := activeV6
 	cfgMu.RUnlock()
 	dnsVal := ""
 	if ep != nil && dcfg.Enabled {
-		dnsVal = recordValue(dcfg, ep.Address)
+		dnsVal = recordValue(dcfg, ep.Address, time.Now())
 	}
 	v6addr, _, v6ep := currentV6()
 	dnsOK, _ := lastDNSOK.Load().(string)
 	dnsErr, _ := lastDNSErr.Load().(string)
 
+	pub := publishSnapshot()
+	lastPub, lastPubValue := "", ""
+	if !pub.LastPublish.IsZero() {
+		lastPub = pub.LastPublish.Format(time.RFC3339)
+	}
+	lastPubValue = pub.LastValue
+	resolveAt := ""
+	rs := serverRes.status()
+	if !rs.ResolvedAt.IsZero() {
+		resolveAt = rs.ResolvedAt.Format(time.RFC3339)
+	}
+
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(statusResp{
-		Listen: actualListenAddr, LocalPort: actualListenPort, Target: targetDisplay(), Servers: servers,
+		Version: Version, Listen: actualListenAddr, LocalPort: actualListenPort,
+		SocketOK: socketOK.Load(), Target: targetDisplay(), Servers: servers,
+		ServerResolveErr: rs.LastErr, ServerResolvedAt: resolveAt, DNSServers: rs.DNSServers,
 		Current: ep, FirstSeen: fs, LastStunOK: lsk,
 		StunOkCount: atomic.LoadInt64(&stunOK), MappingChanges: hist,
-		RelaySessions: nSess, RelayPackets: atomic.LoadInt64(&relayPkts),
-		RelaySessionList: snapshotRelaySessions(),
-		Goroutines:       runtime.NumGoroutine(),
-		UptimeSeconds:    int64(time.Since(startedAt).Seconds()),
-		UPnP:             upnpSnapshot(),
-		V6Enabled:        activeV6.Enabled,
-		V6Address:        v6addr,
-		V6Endpoint:       v6ep,
-		V6Candidates:     v6Candidates(),
-		DNSEnabled:       dcfg.Enabled,
-		DNSProvider:      dcfg.Provider,
-		DNSRecord:        dcfg.Record,
-		DNSValue:         dnsVal,
-		LastDNSOK:        dnsOK,
-		LastDNSErr:       dnsErr,
+		RelaySessions:      relaySessionCount(),
+		RelayPackets:       atomic.LoadInt64(&relayPkts),
+		RelayDropTotal:     atomic.LoadInt64(&relayDropTotal),
+		RelayDropPerIP:     atomic.LoadInt64(&relayDropPerIP),
+		RelaySessionList:   snapshotRelaySessions(),
+		Goroutines:         runtime.NumGoroutine(),
+		UptimeSeconds:      int64(time.Since(startedAt).Seconds()),
+		UPnP:               upnpSnapshot(),
+		V6Enabled:          v6c.Enabled,
+		V6Address:          v6addr,
+		V6Endpoint:         v6ep,
+		V6Candidates:       v6Candidates(),
+		LastPublish:        lastPub,
+		LastPublishedValue: lastPubValue,
+		LastPublishError:   pub.LastError,
+		PublishRetries:     pub.Retries,
+		PublishRetrying:    pub.LastError != "",
+		DNSEnabled:         dcfg.Enabled,
+		DNSProvider:        dcfg.Provider,
+		DNSRecord:          dcfg.Record,
+		DNSValue:           dnsVal,
+		LastDNSOK:          dnsOK,
+		LastDNSErr:         dnsErr,
 	})
 }
 
@@ -1289,10 +1660,8 @@ func publishTestHandler(w http.ResponseWriter, r *http.Request) {
 		Value string `json:"value"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	loadFileConfig(true)
-	cfgMu.RLock()
-	d := activeCF.DNS
-	cfgMu.RUnlock()
+	loadFileConfigEx(true, false) // 只刷新配置，不触发后台发布覆盖本次测试值
+	d := currentConfig().DNS
 	if !d.Enabled || d.Provider == "" || d.Record == "" {
 		writeJSONHTTP(w, 400, map[string]interface{}{"ok": false, "error": "DNS 公告板未启用或未配置 provider/record"})
 		return
@@ -1307,20 +1676,215 @@ func publishTestHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSONHTTP(w, 400, map[string]interface{}{"ok": false, "error": "还没有可用端点"})
 		return
 	}
-	if err := publishDNS(d, value); err != nil {
+	ts := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), dnsPublishTimeout)
+	err := publishDNS(ctx, d, value, ts)
+	cancel()
+	if err != nil {
 		lastDNSErr.Store(err.Error())
 		writeJSONHTTP(w, 500, map[string]interface{}{"ok": false, "error": err.Error()})
 		return
 	}
 	lastDNSErr.Store("")
 	lastDNSOK.Store(time.Now().Format(time.RFC3339))
-	writeJSONHTTP(w, 200, map[string]interface{}{"ok": true, "provider": d.Provider, "record": d.Record, "value": recordValue(d, value)})
+	writeJSONHTTP(w, 200, map[string]interface{}{"ok": true, "provider": d.Provider, "record": d.Record, "value": recordValue(d, value, ts)})
 }
 
 func writeJSONHTTP(w http.ResponseWriter, code int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// ---------- /readyz 功能健康 ----------
+//
+// 契约（spec 第 2 节）：
+//
+//	failed   ：UDP socket 不可用 / required 且启动 5 分钟仍无端点 / 曾经成功过但 lastStunOk > 10min
+//	degraded ：端点未发现（未达 failed）、发布失败重试中、HTTP 自检未就绪
+//	ok       ：其余
+//
+// required 默认 = DNS 公告板 enabled，或 -require-endpoint 显式开启。
+type socketCheck struct {
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type stunReadyCheck struct {
+	OK               bool  `json:"ok"`
+	LastOkAgoSeconds int64 `json:"lastOkAgoSeconds"`
+}
+
+type endpointReadyCheck struct {
+	OK         bool   `json:"ok"`
+	AgeSeconds int64  `json:"ageSeconds"`
+	Required   bool   `json:"required"`
+	Address    string `json:"address,omitempty"`
+}
+
+type publishReadyCheck struct {
+	OK               bool   `json:"ok"`
+	LastOkAgoSeconds int64  `json:"lastOkAgoSeconds"`
+	LastError        string `json:"lastError"`
+	Retrying         bool   `json:"retrying"`
+}
+
+type httpReadyCheck struct {
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type readyzChecks struct {
+	Socket   socketCheck        `json:"socket"`
+	Stun     stunReadyCheck     `json:"stun"`
+	Endpoint endpointReadyCheck `json:"endpoint"`
+	Publish  publishReadyCheck  `json:"publish"`
+	HTTP     httpReadyCheck     `json:"http"`
+}
+
+type readyzResp struct {
+	Status      string       `json:"status"`
+	Component   string       `json:"component"`
+	Version     string       `json:"version"`
+	Checks      readyzChecks `json:"checks"`
+	Listen      string       `json:"listen"`
+	Endpoint    string       `json:"endpoint"`
+	LastStunOk  string       `json:"lastStunOk"`
+	LastPublish string       `json:"lastPublish"`
+}
+
+// endpointRequired 判定端点是否是「必须的」：DNS 公告板启用或显式 -require-endpoint。
+func endpointRequired() bool {
+	if *requireEndpoint {
+		return true
+	}
+	d := currentConfig().DNS
+	return d.Enabled && strings.TrimSpace(d.Provider) != "" && strings.TrimSpace(d.Record) != ""
+}
+
+func readyzHandler(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	uptime := now.Sub(startedAt)
+	ep := getEndpoint()
+	lsk := lastStunOKTime()
+	everStunOK := !lsk.IsZero()
+	required := endpointRequired()
+	pub := publishSnapshot()
+	socketOKNow := socketOK.Load()
+
+	var checks readyzChecks
+	checks.Socket.OK = socketOKNow
+	if !socketOKNow {
+		checks.Socket.Detail = "UDP socket 不可用"
+	}
+	checks.Stun.OK = everStunOK && now.Sub(lsk) <= 10*time.Minute
+	if everStunOK {
+		checks.Stun.LastOkAgoSeconds = int64(now.Sub(lsk).Seconds())
+	}
+	checks.Endpoint.Required = required
+	checks.Endpoint.OK = ep != nil
+	if ep != nil {
+		checks.Endpoint.AgeSeconds = int64(now.Sub(ep.UpdatedAt).Seconds())
+		checks.Endpoint.Address = ep.Address
+	}
+	httpOK := (*httpAddr == "" || statusHTTPOK.Load()) && (*publicHTTP == "" || publicHTTPOK.Load())
+	checks.HTTP.OK = httpOK
+	if !httpOK {
+		checks.HTTP.Detail = "状态/自检 HTTP 监听失败（5s 重试中）"
+	}
+	checks.Publish.OK = pub.LastError == ""
+	checks.Publish.Retrying = pub.LastError != ""
+	checks.Publish.LastError = pub.LastError
+	if !pub.LastPublish.IsZero() {
+		checks.Publish.LastOkAgoSeconds = int64(now.Sub(pub.LastPublish).Seconds())
+	}
+
+	failed := make([]string, 0, 3)
+	if !socketOKNow {
+		failed = append(failed, "UDP socket 不可用")
+	}
+	if required && uptime > 5*time.Minute && ep == nil {
+		failed = append(failed, "要求公网端点但启动 5 分钟仍未发现")
+	}
+	if everStunOK && now.Sub(lsk) > 10*time.Minute {
+		failed = append(failed, "STUN 已超过 10 分钟无响应")
+	}
+
+	status := "ok"
+	switch {
+	case len(failed) > 0:
+		status = "failed"
+	case ep == nil || pub.LastError != "" || !httpOK:
+		status = "degraded"
+	}
+
+	resp := readyzResp{
+		Status:      status,
+		Component:   "stun",
+		Version:     Version,
+		Checks:      checks,
+		Listen:      actualListenAddr,
+		LastStunOk:  formatTimeOrEmpty(lsk),
+		LastPublish: formatTimeOrEmpty(pub.LastPublish),
+	}
+	if ep != nil {
+		resp.Endpoint = ep.Address
+	}
+	code := http.StatusOK
+	if status == "failed" {
+		code = http.StatusServiceUnavailable
+	}
+	writeJSONHTTP(w, code, resp)
+}
+
+func formatTimeOrEmpty(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format(time.RFC3339)
+}
+
+// reconcileHandler 立即触发一次发布对账（成功/失败都返回 ok=true，状态看 /status）。
+func reconcileHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST only", 405)
+		return
+	}
+	loadFileConfig(false)
+	requestPublish("手动对账")
+	ep := getEndpoint()
+	pub := publishSnapshot()
+	resp := map[string]interface{}{
+		"ok":               true,
+		"triggered":        true,
+		"lastPublish":      formatTimeOrEmpty(pub.LastPublish),
+		"lastPublishError": pub.LastError,
+	}
+	if ep != nil {
+		resp["endpoint"] = ep.Address
+	}
+	writeJSONHTTP(w, http.StatusOK, resp)
+}
+
+// serveHTTPWithRetry 监听 HTTP；bind 失败不退出进程，每 5s 重试，
+// 持续失败只影响 readyz.checks.http（供 healthd 观察）。
+func serveHTTPWithRetry(name, addr string, handler http.Handler, ok *atomic.Bool) {
+	for {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			ok.Store(false)
+			log.Printf("%s HTTP 监听 %s 失败：%v，5 秒后重试", name, addr, err)
+			time.Sleep(5 * time.Second)
+			continue
+		}
+		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+		ok.Store(true)
+		log.Printf("%s HTTP 已监听 %s", name, addr)
+		err = srv.Serve(ln)
+		ok.Store(false)
+		log.Printf("%s HTTP 服务退出：%v，5 秒后重试", name, err)
+		time.Sleep(5 * time.Second)
+	}
 }
 
 func startHTTP() {
@@ -1330,16 +1894,66 @@ func startHTTP() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", statusHandler)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("/readyz", readyzHandler)
 	mux.HandleFunc("/publish-test", publishTestHandler)
-	go func() {
-		log.Printf("status http listening on %s", *httpAddr)
-		if err := http.ListenAndServe(*httpAddr, mux); err != nil {
-			log.Printf("status http error: %v", err)
-		}
-	}()
+	mux.HandleFunc("/reconcile", reconcileHandler)
+	go serveHTTPWithRetry("状态", *httpAddr, mux, &statusHTTPOK)
 }
 
 // ---------- main ----------
+
+// 运行时健康标记（/readyz 用）：
+//   - socketOK       UDP socket 是否可用（监听成功且读循环正常）
+//   - statusHTTPOK   /status /readyz /healthz 服务是否在监听（bind 失败会 5s 重试）
+//   - publicHTTPOK   打洞自检页服务是否在监听
+var (
+	socketOK     atomic.Bool
+	statusHTTPOK atomic.Bool
+	publicHTTPOK atomic.Bool
+)
+
+// configWatchLoop 每 3s 检查配置与 IPv6 端点变化：配置变更热加载、
+// IPv6 直连地址变化时主动触发一次发布（v4 端口没变也要重发 TXT）。
+func configWatchLoop() {
+	t := time.NewTicker(3 * time.Second)
+	defer t.Stop()
+	lastV6 := ""
+	for range t.C {
+		loadFileConfig(false)
+		_, _, ep6 := currentV6()
+		if ep6 != lastV6 {
+			changed := ep6 != ""
+			lastV6 = ep6
+			if changed {
+				requestPublish("IPv6 端点变化")
+			}
+		}
+	}
+}
+
+// heartbeatLoop 每分钟打一条状态日志，方便线上 grep 自愈过程。
+func heartbeatLoop() {
+	t := time.NewTicker(60 * time.Second)
+	defer t.Stop()
+	for range t.C {
+		ep := getEndpoint()
+		pub := publishSnapshot()
+		lsk := lastStunOKTime()
+		stunAgo := int64(-1)
+		if !lsk.IsZero() {
+			stunAgo = int64(time.Since(lsk).Seconds())
+		}
+		if ep != nil {
+			log.Printf("心跳：endpoint=%s stunOk=%d 最后STUN=%ds前 relayPkts=%d sessions=%d publishErr=%q",
+				ep.Address, atomic.LoadInt64(&stunOK), stunAgo,
+				atomic.LoadInt64(&relayPkts), relaySessionCount(), pub.LastError)
+		} else {
+			log.Printf("心跳：尚未发现公网端点 stunOk=%d 最后STUN=%ds前 publishErr=%q",
+				atomic.LoadInt64(&stunOK), stunAgo, pub.LastError)
+		}
+	}
+}
+
 func main() {
 	flag.Parse()
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
@@ -1351,34 +1965,26 @@ func main() {
 		}
 	}
 
+	// STUN 服务器解析器：直连公共 DNS；启动解析失败只记录错误，不退出进程。
+	serverRes.setDNSServers(parseDNSServers(*dnsServers))
+	serverRes.setSpecs(defaultServerSpecs())
+
 	target, err := net.ResolveUDPAddr("udp", *targetAddr)
 	if err != nil {
-		log.Fatalf("resolve target: %v", err)
+		log.Fatalf("解析隧道目标地址失败：%v", err)
 	}
-	for _, s := range strings.Split(*stunServers, ",") {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			continue
-		}
-		if a, err := net.ResolveUDPAddr("udp", s); err == nil {
-			activeServers = append(activeServers, a)
-		}
-	}
-	if len(activeServers) == 0 {
-		log.Fatalf("no stun servers")
-	}
-	loadFileConfig(true)
 
 	// 端口决策：-listen 优先；否则 settings.json 的 stunPort；都没有则 :0 随机端口。
 	listenSpec := resolveListenAddr()
 	laddr, err := net.ResolveUDPAddr("udp", listenSpec)
 	if err != nil {
-		log.Fatalf("resolve listen: %v", err)
+		log.Fatalf("解析监听地址失败：%v", err)
 	}
 	conn, err := net.ListenUDP("udp", laddr)
 	if err != nil {
-		log.Fatalf("listen: %v", err)
+		log.Fatalf("监听 UDP 失败：%v", err)
 	}
+	socketOK.Store(true)
 	// 记录实际绑定地址（:0 时端口由内核分配），供状态接口和 UPnP 使用。
 	actualListenAddr = conn.LocalAddr().String()
 	actualListenPort = 0
@@ -1386,68 +1992,67 @@ func main() {
 		actualListenAddr = ua.String()
 		actualListenPort = ua.Port
 	}
-	log.Printf("gateway-stun listening on %s (requested %q, settings-file=%s), relay -> %s, keepalive=%s, http=%s",
-		actualListenAddr, listenSpec, *settingsFile, target, *keepalive, *httpAddr)
+	// UDP 读写缓冲调大，降低突发流量丢包（失败忽略，不影响功能）。
+	_ = conn.SetReadBuffer(1 << 20)
+	_ = conn.SetWriteBuffer(1 << 20)
+	log.Printf("gateway-stun %s 监听 %s（请求 %q，settings-file=%s），中继 -> %s，keepalive=%s，http=%s",
+		Version, actualListenAddr, listenSpec, *settingsFile, target, *keepalive, *httpAddr)
 
 	if *once {
+		deadline := time.Now().Add(10 * time.Second)
+		for len(currentServers()) == 0 && time.Now().Before(deadline) {
+			_ = serverRes.resolve()
+			if len(currentServers()) == 0 {
+				time.Sleep(time.Second)
+			}
+		}
+		if len(currentServers()) == 0 {
+			log.Fatalf("STUN 服务器地址解析失败")
+		}
 		tx := newTransactionID()
 		req := buildBindingRequest(tx)
 		for _, srv := range currentServers() {
 			_, _ = conn.WriteToUDP(req, srv)
 		}
 		buf := make([]byte, 4096)
-		deadline := time.Now().Add(6 * time.Second)
+		deadline = time.Now().Add(6 * time.Second)
 		for time.Now().Before(deadline) {
 			_ = conn.SetReadDeadline(deadline)
-			n, _, err := conn.ReadFromUDP(buf)
-			if err != nil {
+			n, _, rerr := conn.ReadFromUDP(buf)
+			if rerr != nil {
 				break
 			}
 			if isSTUN(buf[:n]) && stunTxID(buf[:n]) == hex.EncodeToString(tx) {
 				if ip, port, ok := parseMapped(buf[:n]); ok {
-					fmt.Printf("mapped=%s\n", net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)))
+					fmt.Printf("mapped=%s\n", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 					return
 				}
 			}
 		}
-		log.Fatalf("no STUN response")
+		log.Fatalf("没有收到 STUN 响应")
 	}
 
-	go relayLoop(conn, target)
+	go serverRes.run()
+	loadFileConfig(true)
+	go publishCoordinator()
+
+	go relayLoop(conn)
 	go stunLoop(conn)
-	go func() {
-		t := time.NewTicker(3 * time.Second)
-		lastV6 := ""
-		for range t.C {
-			loadFileConfig(false)
-			// IPv6 前缀变化（v4 端口没变）也要重新发布 TXT
-			if _, _, ep6 := currentV6(); ep6 != "" && ep6 != lastV6 {
-				lastV6 = ep6
-				if cur := getEndpoint(); cur != nil {
-					go publish(*cur, "", false)
-				}
-			}
-		}
-	}()
+	go configWatchLoop()
 	startHTTP()
 	startPublicHTTP()
 	if *upnpEnabled {
 		go upnpLoop()
 	}
+	go heartbeatLoop()
 
-	go func() {
-		t := time.NewTicker(60 * time.Second)
-		for range t.C {
-			loadFileConfig(false)
-			if ep := getEndpoint(); ep != nil {
-				log.Printf("heartbeat: endpoint=%s stunOk=%d relayPkts=%d",
-					ep.Address, atomic.LoadInt64(&stunOK), atomic.LoadInt64(&relayPkts))
-			} else {
-				log.Printf("heartbeat: endpoint not discovered yet")
-			}
-		}
-	}()
-	select {}
+	// SIGTERM/SIGINT：删除本进程建立的 UPnP 映射后再退出，避免路由器上留孤儿端口。
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.Signal(15))
+	sig := <-sigCh
+	log.Printf("收到退出信号 %v，清理 UPnP 映射后退出", sig)
+	upnpShutdown()
+	os.Exit(0)
 }
 
 // ---------- 打洞端口自检（/punch 页面 + /api/punch） ----------
@@ -1617,12 +2222,7 @@ func startPublicHTTP() {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/punch", http.StatusFound)
 	})
-	go func() {
-		log.Printf("punch self-test page listening on %s", *publicHTTP)
-		if err := http.ListenAndServe(*publicHTTP, mux); err != nil {
-			log.Printf("punch http error: %v", err)
-		}
-	}()
+	go serveHTTPWithRetry("打洞自检页", *publicHTTP, mux, &publicHTTPOK)
 }
 
 const punchPageHTML = `<!DOCTYPE html>

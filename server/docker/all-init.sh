@@ -1,7 +1,7 @@
 #!/bin/sh
 # 归途单容器模式的初始化（容器内 root UID，只带 NET_ADMIN + DAC_OVERRIDE）：
-#   - 准备 /data 子目录（DAC_OVERRIDE 允许任意属主）
-#   - 用 runit 监督 core / stun / admin / plumb / proxy 五个子进程
+#   - 准备 /data 子目录（DAC_OVERRIDE 允许任意属主，含 /data/health 自愈状态目录）
+#   - 用 runit 监督 core / stun / admin / plumb / proxy / healthd 六个子进程
 #   - 收到 TERM 时按反序停止，让 plumber 有机会清理 ip rule / iptables
 #
 # 这里不做任何 chown / mknod：/data 的所有权由宿主机映射目录决定，
@@ -27,15 +27,17 @@ if [ ! -e /dev/net/tun ]; then
   fi
 fi
 
-if ! mkdir -p "$DATA/stun" "$DATA/proxy" 2>/dev/null; then
+# /data/health 存放自愈事件与心跳文件（healthd / plumber / proxy-runner 读写）。
+if ! mkdir -p "$DATA/stun" "$DATA/proxy" "$DATA/health" 2>/dev/null; then
   log "无法写入数据目录 $DATA（当前 uid=$(id -u)）；请检查映射目录权限"
   exit 1
 fi
 
 runsvdir_pid=""
 stop_all() {
-  # 反序停止：先撤出口规则，再停管理台/打洞，最后停 core。
-  for name in plumb proxy admin stun core; do
+  # 反序停止：最先停 healthd（否则它会在关机过程中把刚停掉的组件又拉起来），
+  # 再撤出口规则、停管理台/打洞，最后停 core。
+  for name in healthd plumb proxy admin stun core; do
     sv -w 10 force-stop "/etc/homing/services/$name" >/dev/null 2>&1 || true
   done
   if [ -n "$runsvdir_pid" ]; then
