@@ -1,4 +1,4 @@
-归途 Homing Windows 客户端 1.0.2
+归途 Homing Windows 客户端 1.0.3
 ================================
 
 一、这是什么
@@ -106,6 +106,7 @@
      homing-win-console.exe --selftest
      homing-win-console.exe --ui-selftest           （窗口自检：显示 2 秒后自动退出）
      homing-win-console.exe --ui-screenshot ui.png  （界面截图自检，用于反馈显示问题）
+     homing-win-console.exe --ui-frames 目录        （连续抓帧，用于反馈界面闪烁问题）
      homing-win-console.exe --dry-run-connect <配置.json>
      homing-win-console.exe --dry-run-connect 1        （本地第 1 份配置）
 
@@ -120,6 +121,13 @@
 
 八、版本
 --------
+1.0.3（Windows amd64，纯 Go / 无 cgo）
+  * 修复 1.0.2 在高 DPI 缩放下「配置列表/界面一直闪烁」的问题：去掉主窗口
+    WS_EX_COMPOSITED 整窗双缓冲；状态横幅/磁贴改为无擦除整块自绘；
+    状态没变化时不再重绘（按钮、配置列表、日志同理）。
+  * 窗口初始尺寸按屏幕工作区自动收紧并居中：150% 缩放的小屏上不再超出屏幕。
+  * 新增 --ui-frames 诊断参数（连续抓帧，排查闪烁）。
+  * 隧道 / 自愈 / 换网重建逻辑与 1.0.2 保持一致。
 1.0.2（Windows amd64，纯 Go / 无 cgo）
   * 界面重做：浅灰底 + 白色圆角卡片；顶部自绘状态横幅（状态色、连接时长、握手、流量），
     四张指标磁贴（探针 / 公告板 / 代理出口 / 物理网络），配置列表与操作区分区排列，

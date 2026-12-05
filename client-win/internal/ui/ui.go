@@ -15,9 +15,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/lxn/walk"
 	"github.com/lxn/walk/declarative"
+	"github.com/lxn/win"
 
 	"homing/client-win/internal/app"
 	"homing/client-win/internal/daemon"
@@ -31,6 +33,8 @@ const (
 	textDisconnected = "未连接"
 	textDisabled     = "—"
 	msgBoxYes        = 6
+	// spiGetWorkArea 是 Win32 SystemParametersInfo 的 SPI_GETWORKAREA。
+	spiGetWorkArea = 0x0030
 )
 
 // Main 主窗口。
@@ -136,7 +140,7 @@ func (m *Main) create() error {
 	table := declarative.TableView{
 		AssignTo:                 &m.tv,
 		Font:                     fontBody,
-		MinSize:                  declarative.Size{Height: 150},
+		MinSize:                  declarative.Size{Height: 96},
 		StretchFactor:            1,
 		AlternatingRowBG:         true,
 		LastColumnStretched:      true,
@@ -212,7 +216,7 @@ func (m *Main) create() error {
 				ReadOnly:      true,
 				VScroll:       true,
 				Font:          fontMono,
-				MinSize:       declarative.Size{Height: 140},
+				MinSize:       declarative.Size{Height: 92},
 				StretchFactor: 1,
 				Background:    declarative.SolidColorBrush{Color: colorCard},
 			},
@@ -221,31 +225,32 @@ func (m *Main) create() error {
 
 	var mw *walk.MainWindow
 	desc := declarative.MainWindow{
-		AssignTo:        &mw,
-		Title:           app.MainWindowTitle,
-		Size:            declarative.Size{Width: 1080, Height: 860},
-		MinSize:         declarative.Size{Width: 1000, Height: 760},
-		Font:            fontBody,
-		Background:      declarative.SolidColorBrush{Color: colorPageBG},
-		DoubleBuffering: true,
+		AssignTo:   &mw,
+		Title:      app.MainWindowTitle,
+		Size:       declarative.Size{Width: 1080, Height: 860},
+		MinSize:    declarative.Size{Width: 1000, Height: 620},
+		Font:       fontBody,
+		Background: declarative.SolidColorBrush{Color: colorPageBG},
 		Layout: declarative.VBox{
-			Margins: declarative.Margins{Left: 18, Top: 16, Right: 18, Bottom: 14},
-			Spacing: 12,
+			Margins: declarative.Margins{Left: 18, Top: 12, Right: 18, Bottom: 10},
+			Spacing: 8,
 		},
 		Children: []declarative.Widget{
 			declarative.CustomWidget{
 				AssignTo:            &m.hero.cw,
-				MinSize:             declarative.Size{Height: 112},
-				MaxSize:             declarative.Size{Height: 112},
+				MinSize:             declarative.Size{Height: 96},
+				MaxSize:             declarative.Size{Height: 96},
 				InvalidatesOnResize: true,
+				PaintMode:           declarative.PaintNoErase, // 自绘铺满背景，避免擦除闪烁
 				Paint:               m.hero.paint,
 			},
 			actionBar,
 			declarative.CustomWidget{
 				AssignTo:            &m.tiles.cw,
-				MinSize:             declarative.Size{Height: 92},
-				MaxSize:             declarative.Size{Height: 92},
+				MinSize:             declarative.Size{Height: 80},
+				MaxSize:             declarative.Size{Height: 80},
 				InvalidatesOnResize: true,
+				PaintMode:           declarative.PaintNoErase,
 				Paint:               m.tiles.paint,
 			},
 			middleRow,
@@ -260,6 +265,7 @@ func (m *Main) create() error {
 	m.fonts = newUIFonts()
 	m.hero.fonts = m.fonts
 	m.tiles.fonts = m.fonts
+	m.fitWindowToScreen()
 
 	// 窗口关闭 → 最小化到托盘。
 	mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
@@ -294,11 +300,55 @@ func (m *Main) styleStatusCell(style *walk.CellStyle) {
 	}
 }
 
+// fitWindowToScreen 让初始窗口不超过当前屏幕工作区（150% 缩放的小屏上 1080x860 会超出屏幕）。
+func (m *Main) fitWindowToScreen() {
+	if m.mw == nil {
+		return
+	}
+	dpi := m.mw.DPI()
+	var wa win.RECT
+	if !win.SystemParametersInfo(spiGetWorkArea, 0, unsafe.Pointer(&wa), 0) {
+		return
+	}
+	work := walk.SizeTo96DPI(walk.Size{
+		Width:  int(wa.Right - wa.Left),
+		Height: int(wa.Bottom - wa.Top),
+	}, dpi)
+	cur := m.mw.Size()
+	maxW, maxH := work.Width*94/100, work.Height*94/100
+	w, h := cur.Width, cur.Height
+	if w > maxW {
+		w = maxW
+	}
+	if h > maxH {
+		h = maxH
+	}
+	if w < cur.Width || h < cur.Height {
+		if err := m.mw.SetSize(walk.Size{Width: w, Height: h}); err != nil {
+			return
+		}
+	}
+	// 居中到主屏工作区（主屏原点为 0,0）。
+	b := m.mw.Bounds()
+	if b.Width <= work.Width && b.Height <= work.Height {
+		x := (work.Width - b.Width) / 2
+		y := (work.Height - b.Height) / 2
+		_ = m.mw.SetBounds(walk.Rectangle{X: x, Y: y, Width: b.Width, Height: b.Height})
+	}
+}
 
+// run 显示窗口并进入消息循环（阻塞到退出）。
 func (m *Main) run() error {
 	m.mw.SetVisible(true)
 	_ = m.mw.Activate()
-	// 后台每 2 秒刷新一次界面（与 daemon tick 对齐）。
+	m.startAutoRefresh()
+	m.mw.Run()
+	return nil
+}
+
+// startAutoRefresh 启动后台刷新：每 2 秒把 daemon 状态同步到界面（与 daemon tick 对齐）。
+// 注意：内容没变时自绘卡片不会重绘（hero/tiles 的 set 返回 false），避免周期性闪烁。
+func (m *Main) startAutoRefresh() {
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
@@ -309,8 +359,6 @@ func (m *Main) run() error {
 			m.mw.Synchronize(m.refresh)
 		}
 	}()
-	m.mw.Run()
-	return nil
 }
 
 // loadIcon 加载内嵌图标。
@@ -443,8 +491,9 @@ func (m *Main) refresh() {
 			Status:   profileStatusText(p.ID, active, st),
 		})
 	}
-	m.model.SetRows(rows)
+	rowsChanged := m.model.SetRows(rows)
 	// 没有选中行时自动选中「当前配置」或第一行，避免「连接」按钮一直不可用。
+	idxReset := false
 	if len(rows) > 0 {
 		idx := m.tv.CurrentIndex()
 		if idx < 0 || idx >= len(rows) {
@@ -456,10 +505,12 @@ func (m *Main) refresh() {
 				}
 			}
 			_ = m.tv.SetCurrentIndex(target)
+			idxReset = true
 		}
 	}
 
-	// 顶部状态横幅与指标磁贴（自绘，UI 线程内更新）。
+	// 顶部状态横幅与指标磁贴（自绘，UI 线程内更新；内容不变时不重绘）。
+	heroChanged, tilesChanged := false, false
 	if m.hero != nil && m.hero.cw != nil {
 		name := st.ProfileName
 		endpoint := ""
@@ -469,16 +520,20 @@ func (m *Main) refresh() {
 			}
 			endpoint = rows[idx].Endpoint
 		}
-		m.hero.set(st, name, endpoint)
+		heroChanged = m.hero.set(st, name, endpoint)
 	}
 	if m.tiles != nil && m.tiles.cw != nil {
 		note := st.SelfProxyNote
 		if note == "" {
 			note = m.proxyText()
 		}
-		m.tiles.set(st, note)
+		tilesChanged = m.tiles.set(st, note)
 	}
 	m.updateButtons()
+	if debugPaint {
+		fmt.Fprintf(os.Stderr, "DEBUG refresh: rows=%v idxReset=%v hero=%v tiles=%v\n",
+			rowsChanged, idxReset, heroChanged, tilesChanged)
+	}
 
 	// 日志
 	logText := strings.Join(m.ctrl.LogLines(250), "\r\n")
@@ -501,7 +556,7 @@ func (m *Main) updateButtons() {
 }
 
 func (m *Main) setEnabled(b *walk.PushButton, enabled bool) {
-	if b == nil {
+	if b == nil || b.Enabled() == enabled {
 		return
 	}
 	b.SetEnabled(enabled)

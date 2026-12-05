@@ -36,6 +36,7 @@ func main() {
 		dataDir  = flag.String("data-dir", "", "覆盖数据目录（默认 %ProgramData%\\Homing，诊断用）")
 		uiTest   = flag.Bool("ui-selftest", false, "创建并显示主窗口约 2 秒后自动退出（UI 自检，不需要管理员）")
 		uiShot   = flag.String("ui-screenshot", "", "把主窗口截图保存为 PNG 后退出（UI 自检，不需要管理员）")
+		uiFrames = flag.String("ui-frames", "", "连续抓取多帧到目录，用于排查界面闪烁（UI 诊断，不需要管理员）")
 	)
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "归途 Homing Windows 客户端 %s\n\n用法：\n", app.Version)
@@ -44,6 +45,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  homing-win.exe --dry-run-connect <配置>   打印将执行的 netsh 命令（配置文件路径，或本地配置 ID/名称/序号）\n")
 		fmt.Fprintf(os.Stderr, "  homing-win.exe --ui-selftest             创建主窗口约 2 秒后自动退出（UI 自检，不需要管理员）\n")
 		fmt.Fprintf(os.Stderr, "  homing-win.exe --ui-screenshot <png>     把主窗口截图保存为 PNG 后退出（UI 自检，不需要管理员）\n")
+		fmt.Fprintf(os.Stderr, "  homing-win.exe --ui-frames <目录>        连续抓帧到目录，用于排查闪烁（UI 诊断，不需要管理员）\n")
 		fmt.Fprintf(os.Stderr, "  homing-win.exe --version                 打印版本号\n\n可选参数：\n")
 		flag.PrintDefaults()
 	}
@@ -64,6 +66,9 @@ func main() {
 	}
 	if *uiShot != "" {
 		os.Exit(runUIScreenshot(*uiShot, *dataDir))
+	}
+	if *uiFrames != "" {
+		os.Exit(runUIFrames(*uiFrames, *dataDir))
 	}
 	if flag.NArg() > 0 {
 		app.MessageBox(app.AppName, "无法识别的参数："+flag.Arg(0)+"\n\n请查看 --help 或使用 --selftest / --dry-run-connect。", app.MsgBoxIconWarning)
@@ -169,5 +174,26 @@ func runUIScreenshot(pngPath, dataDir string) int {
 		return 1
 	}
 	fmt.Println("UI SCREENSHOT OK:", pngPath)
+	return 0
+}
+
+// runUIFrames 连续抓取多帧到目录，用于排查界面闪烁/重绘问题。
+func runUIFrames(dir, dataDir string) int {
+	if dataDir == "" {
+		dataDir = filepath.Join(os.TempDir(), "homing-uitest")
+	}
+	_ = os.Setenv("HOMING_DATA_DIR", dataDir)
+	ctrl, err := app.New()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "UI FRAMES FAIL: 初始化失败:", err)
+		return 1
+	}
+	ctrl.Start()
+	defer ctrl.Shutdown()
+	if err := ui.RunFrames(ctrl, dir); err != nil {
+		fmt.Fprintln(os.Stderr, "UI FRAMES FAIL:", err)
+		return 1
+	}
+	fmt.Println("UI FRAMES OK:", dir)
 	return 0
 }

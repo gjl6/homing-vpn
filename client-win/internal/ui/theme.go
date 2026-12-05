@@ -146,6 +146,15 @@ func fillCircle(canvas *walk.Canvas, c walk.Color, b walk.Rectangle) error {
 	return canvas.FillEllipse(brush, b)
 }
 
+func fillRect(canvas *walk.Canvas, c walk.Color, b walk.Rectangle) error {
+	brush, err := walk.NewSolidColorBrush(c)
+	if err != nil {
+		return err
+	}
+	defer brush.Dispose()
+	return canvas.FillRectangle(brush, b)
+}
+
 // customWidgetBounds 返回自绘控件的客户区尺寸（1/96 单位）。
 // 注意不能用 canvas.Bounds()：它取的是 HDC 的屏幕尺寸，而不是控件尺寸。
 func customWidgetBounds(cw *walk.CustomWidget) walk.Rectangle {
@@ -182,29 +191,43 @@ type heroWidget struct {
 	textColor walk.Color
 }
 
-// set 更新横幅内容并重绘（必须在 UI 线程调用）。
-func (h *heroWidget) set(st daemon.Status, profileName, endpointFallback string) {
-	h.dot = statusDotColor(st)
-	h.textColor = h.dot
-	if !st.Connected && !st.Connecting {
-		h.textColor = colorSubText
+// set 更新横幅内容；内容没变时返回 false（不重绘，避免周期性闪烁）。
+func (h *heroWidget) set(st daemon.Status, profileName, endpointFallback string) bool {
+	next := heroWidget{
+		cw:        h.cw,
+		fonts:     h.fonts,
+		dot:       statusDotColor(st),
+		status:    statusCardText(st),
+		uptime:    statusUptime(st),
+		handshake: "最近握手　" + shortHandshakeText(st),
+		traffic:   fmt.Sprintf("流量　↓ %s　↑ %s", formatBytes(st.RxBytes), formatBytes(st.TxBytes)),
 	}
-	h.status = statusCardText(st)
-	h.detail1 = "配置：" + textOr(profileName, "未选择")
+	next.textColor = next.dot
+	if !st.Connected && !st.Connecting {
+		next.textColor = colorSubText
+	}
+	next.detail1 = "配置：" + textOr(profileName, "未选择")
 	endpoint := st.Endpoint
 	if endpoint == "" {
 		endpoint = endpointFallback
 	}
-	h.detail2 = "端点：" + textOr(endpoint, "—")
+	next.detail2 = "端点：" + textOr(endpoint, "—")
 	if st.Connected {
-		h.detail2 += fmt.Sprintf("　·　MTU 1420　·　后端 %s", textOr(st.Backend, "userspace"))
+		next.detail2 += fmt.Sprintf("　·　MTU 1420　·　后端 %s", textOr(st.Backend, "userspace"))
 	}
-	h.uptime = statusUptime(st)
-	h.handshake = "最近握手　" + shortHandshakeText(st)
-	h.traffic = fmt.Sprintf("流量　↓ %s　↑ %s", formatBytes(st.RxBytes), formatBytes(st.TxBytes))
+
+	if next.dot == h.dot && next.textColor == h.textColor &&
+		next.status == h.status && next.detail1 == h.detail1 && next.detail2 == h.detail2 &&
+		next.uptime == h.uptime && next.handshake == h.handshake && next.traffic == h.traffic {
+		return false
+	}
+	h.dot, h.textColor = next.dot, next.textColor
+	h.status, h.detail1, h.detail2 = next.status, next.detail1, next.detail2
+	h.uptime, h.handshake, h.traffic = next.uptime, next.handshake, next.traffic
 	if h.cw != nil {
 		h.cw.Invalidate()
 	}
+	return true
 }
 
 func (h *heroWidget) paint(canvas *walk.Canvas, update walk.Rectangle) error {
@@ -220,6 +243,10 @@ func (h *heroWidget) paint(canvas *walk.Canvas, update walk.Rectangle) error {
 		f = newUIFonts()
 	}
 
+	// PaintNoErase：自己铺满整块背景，避免系统先擦成灰色再画卡片造成闪烁。
+	if err := fillRect(canvas, colorPageBG, b); err != nil {
+		return err
+	}
 	if err := paintCard(canvas, b, colorCard, colorCardEdge, 14); err != nil {
 		return err
 	}
@@ -246,27 +273,27 @@ func (h *heroWidget) paint(canvas *walk.Canvas, update walk.Rectangle) error {
 
 	// 左侧：状态大标题 + 两行说明。
 	_ = drawText(canvas, h.status, f.status, h.textColor, walk.Rectangle{
-		X: textX, Y: b.Y + 16, Width: rightX - textX - 8, Height: 34,
+		X: textX, Y: b.Y + 14, Width: rightX - textX - 8, Height: 32,
 	}, walk.TextSingleLine|walk.TextVCenter|walk.TextLeft|walk.TextEndEllipsis)
 	_ = drawText(canvas, h.detail1, f.smallBo, colorText, walk.Rectangle{
-		X: textX, Y: b.Y + 56, Width: rightX - textX - 8, Height: 18,
+		X: textX, Y: b.Y + 50, Width: rightX - textX - 8, Height: 16,
 	}, walk.TextSingleLine|walk.TextVCenter|walk.TextLeft|walk.TextEndEllipsis)
 	_ = drawText(canvas, h.detail2, f.small, colorSubText, walk.Rectangle{
-		X: textX, Y: b.Y + 78, Width: rightX - textX - 8, Height: 18,
+		X: textX, Y: b.Y + 70, Width: rightX - textX - 8, Height: 16,
 	}, walk.TextSingleLine|walk.TextVCenter|walk.TextLeft|walk.TextEndEllipsis)
 
 	// 右侧：连接时长（大号等宽）+ 最近握手 / 流量。
 	_ = drawText(canvas, "连接时长", f.title, colorFaint, walk.Rectangle{
-		X: rightX, Y: b.Y + 18, Width: rightW, Height: 16,
+		X: rightX, Y: b.Y + 10, Width: rightW, Height: 14,
 	}, walk.TextSingleLine|walk.TextVCenter|walk.TextRight)
 	_ = drawText(canvas, h.uptime, f.uptime, colorText, walk.Rectangle{
-		X: rightX, Y: b.Y + 34, Width: rightW, Height: 28,
+		X: rightX, Y: b.Y + 26, Width: rightW, Height: 26,
 	}, walk.TextSingleLine|walk.TextVCenter|walk.TextRight)
 	_ = drawText(canvas, h.handshake, f.small, colorSubText, walk.Rectangle{
-		X: rightX, Y: b.Y + 66, Width: rightW, Height: 18,
+		X: rightX, Y: b.Y + 56, Width: rightW, Height: 16,
 	}, walk.TextSingleLine|walk.TextVCenter|walk.TextRight|walk.TextEndEllipsis)
 	_ = drawText(canvas, h.traffic, f.small, colorSubText, walk.Rectangle{
-		X: rightX, Y: b.Y + 86, Width: rightW, Height: 18,
+		X: rightX, Y: b.Y + 74, Width: rightW, Height: 16,
 	}, walk.TextSingleLine|walk.TextVCenter|walk.TextRight|walk.TextEndEllipsis)
 
 	return nil
@@ -339,15 +366,18 @@ func shortHandshakeText(st daemon.Status) string {
 // ------------------------------- 指标磁贴 -------------------------------
 
 // demoStatus 只在设置环境变量 HOMING_UI_DEMO=1 时用于界面截图演示，
-// 返回一份「已连接」的假状态，不影响真实隧道逻辑。
+// 返回一份「已连接」的假状态（连接时长会随刷新走动），不影响真实隧道逻辑。
 func demoStatus() daemon.Status {
 	now := time.Now()
+	if demoStart.IsZero() {
+		demoStart = now.Add(-(2*time.Hour + 13*time.Minute + 42*time.Second))
+	}
 	var st daemon.Status
 	st.Connected = true
 	st.ProfileName = "测试网关 · 局域网直连"
 	st.Backend = "userspace"
 	st.Endpoint = "192.168.9.22:51820"
-	st.SinceUnix = now.Add(-(2*time.Hour + 13*time.Minute + 42*time.Second)).Unix()
+	st.SinceUnix = demoStart.Unix()
 	st.LatestHandshakeUnix = now.Add(-3 * time.Second).Unix()
 	st.HandshakeAgeSeconds = 3
 	st.RxBytes = 18452301
@@ -368,6 +398,10 @@ func demoStatus() daemon.Status {
 	return st
 }
 
+// demoStart 是演示模式的连接起始时间（让「连接时长」每次刷新递增）。
+var demoStart time.Time
+
+
 type statTile struct {
 	title string
 	value string
@@ -382,8 +416,8 @@ type statBoard struct {
 	tiles [4]statTile
 }
 
-// set 更新磁贴内容并重绘（必须在 UI 线程调用）。
-func (s *statBoard) set(st daemon.Status, proxyNote string) {
+// set 更新磁贴内容；内容没变时返回 false（不重绘，避免周期性闪烁）。
+func (s *statBoard) set(st daemon.Status, proxyNote string) bool {
 	probeValue, probeColor := probeShort(st)
 	probeSub := "—"
 	if st.Connected {
@@ -411,15 +445,20 @@ func (s *statBoard) set(st daemon.Status, proxyNote string) {
 
 	netValue, netSub, netColor := networkShort(st)
 
-	s.tiles = [4]statTile{
+	next := [4]statTile{
 		{title: "探针", value: probeValue, sub: probeSub, color: probeColor},
 		{title: "公告板", value: discValue, sub: discSub, color: colorText},
 		{title: "代理出口", value: proxyValue, sub: "经隧道访问 10.8.0.1:51822", color: proxyColor},
 		{title: "物理网络", value: netValue, sub: netSub, color: netColor},
 	}
+	if next == s.tiles {
+		return false
+	}
+	s.tiles = next
 	if s.cw != nil {
 		s.cw.Invalidate()
 	}
+	return true
 }
 
 func (s *statBoard) paint(canvas *walk.Canvas, update walk.Rectangle) error {
@@ -433,6 +472,10 @@ func (s *statBoard) paint(canvas *walk.Canvas, update walk.Rectangle) error {
 	f := s.fonts
 	if f == nil {
 		f = newUIFonts()
+	}
+	// PaintNoErase：先铺满页面底色（磁贴之间的间隙），避免残影。
+	if err := fillRect(canvas, colorPageBG, b); err != nil {
+		return err
 	}
 	const gap = 12
 	tileW := (b.Width - gap*3) / 4
@@ -452,13 +495,13 @@ func (s *statBoard) paint(canvas *walk.Canvas, update walk.Rectangle) error {
 			innerX = tile.X + 4
 		}
 		_ = drawText(canvas, t.title, f.title, colorFaint, walk.Rectangle{
-			X: innerX, Y: tile.Y + 13, Width: innerW, Height: 16,
+			X: innerX, Y: tile.Y + 11, Width: innerW, Height: 16,
 		}, walk.TextSingleLine|walk.TextVCenter|walk.TextLeft)
 		_ = drawText(canvas, t.value, f.value, t.color, walk.Rectangle{
-			X: innerX, Y: tile.Y + 32, Width: innerW, Height: 24,
+			X: innerX, Y: tile.Y + 28, Width: innerW, Height: 24,
 		}, walk.TextSingleLine|walk.TextVCenter|walk.TextLeft|walk.TextEndEllipsis)
 		_ = drawText(canvas, t.sub, f.small, colorSubText, walk.Rectangle{
-			X: innerX, Y: tile.Y + 58, Width: innerW, Height: 18,
+			X: innerX, Y: tile.Y + 53, Width: innerW, Height: 18,
 		}, walk.TextSingleLine|walk.TextVCenter|walk.TextLeft|walk.TextEndEllipsis)
 	}
 	return nil

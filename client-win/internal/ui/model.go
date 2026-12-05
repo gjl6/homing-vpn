@@ -43,13 +43,14 @@ func (m *profileTableModel) Value(row, col int) interface{} {
 	return ""
 }
 
-// SetRows 更新列表内容；内容没变时不重置（避免每 2 秒闪烁/丢选中）。
-func (m *profileTableModel) SetRows(rows []profileRow) {
+// SetRows 更新列表内容；内容没变时不重置（避免每 2 秒闪烁/丢选中），返回是否有变化。
+func (m *profileTableModel) SetRows(rows []profileRow) bool {
 	if rowsEqual(m.rows, rows) {
-		return
+		return false
 	}
 	m.rows = rows
 	m.PublishRowsReset()
+	return true
 }
 
 // Rows 返回当前行（副本）。
