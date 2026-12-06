@@ -1,7 +1,8 @@
 // gateway-stun: 自研 STUN 打洞 + 隧道 中继 + 端点发布 + 状态接口（1.3.0 自愈版）
 //
-//  1. 用同一个 UDP socket 向多个 STUN 服务器查询公网映射，每 15s 保活；
-//     STUN 服务器域名直连公共 DNS 解析（绕过容器 /etc/resolv.conf 的 fake-ip）；
+//  1. 用同一个 UDP socket 向多个 STUN 服务器查询公网映射：稳定后 15s 保活，
+//     启动/失联期间自动 3s 快重试；STUN 服务器域名直连公共 DNS 解析（绕过容器
+//     /etc/resolv.conf 的 fake-ip）；
 //  2. 端点稳定化投票：候选 mapping 连续 2 轮一致（或单服务器）才采纳，避免抖动；
 //  3. 发布协调器单协程：endpoint.json 原子写 → notify → on-change-cmd → DNS，
 //     失败指数退避重试，支持每 10min 对账重发与 POST /reconcile；
@@ -59,7 +60,8 @@ var (
 	settingsFile     = flag.String("settings-file", "/data/settings.json", "管理台设置文件（只读 stunPort；文件缺失或字段为 0 时用随机端口）")
 	targetAddr       = flag.String("target", "127.0.0.1:51820", "隧道服务地址（隧道核心 发布端口）")
 	stunServers      = flag.String("stun", "stun.miwifi.com:3478,stun.chat.bilibili.com:3478,stun.l.google.com:19302", "STUN 服务器，逗号分隔")
-	keepalive        = flag.Duration("keepalive", 15*time.Second, "STUN 保活间隔")
+	keepalive        = flag.Duration("keepalive", 10*time.Second, "STUN 保活间隔（失联时自动降为 3s 快重试）")
+	stunFailedAfter  = flag.Duration("stun-failed-after", 10*time.Minute, "STUN 连续无响应超过该时长才判 /readyz failed（此前为 degraded，避免误重启打洞进程）")
 	sessionTTL       = flag.Duration("session-ttl", 3*time.Minute, "中继会话空闲回收时间")
 	maxSessions      = flag.Int("max-sessions", 4096, "中继会话总数上限（超限丢弃并计数）")
 	maxSessionsPerIP = flag.Int("max-sessions-per-ip", 32, "每源 IP 中继会话上限（超限丢弃并计数）")
@@ -334,10 +336,10 @@ func getEndpoint() *Endpoint {
 
 // ---------- 端点稳定化投票 ----------
 //
-// 每轮 keepalive 向所有 STUN 服务器发同一个事务请求，把各服务器的回包记成
-// server → mapping 的票；一轮结束后取票数最多的候选 mapping。只有候选 mapping
-// 连续 2 轮一致（或本轮只有一个服务器回包）才采纳，避免 NAT 抖动/单服务器异常
-// 导致端点乱跳；两次变更发布之间至少间隔 5s。
+// 每轮向所有 STUN 服务器发同一个事务请求，把各服务器的回包记成
+// server → mapping 的票；一轮结束后取票数最多的候选 mapping。全体一致/单服务器
+// 本轮即采纳；只有绝对多数但非全体一致才要求连续 2 轮，避免 NAT 抖动导致端点乱跳；
+// 两次变更发布之间至少间隔 5s。
 const endpointMinChangeInterval = 5 * time.Second
 
 // mappingVote 是跨轮的候选一致性状态机（纯逻辑，便于单测）。
@@ -347,6 +349,11 @@ type mappingVote struct {
 }
 
 // observe 记录一轮 server→mapping 结果，返回本轮候选 mapping 与是否达到采纳条件。
+//
+// 采纳规则（1.3.0 起加速）：
+//   - 所有回包一致（典型家庭 NAT：多个 STUN 服务器看到同一公网映射）→ 本轮立即采纳；
+//   - 只有一个服务器回包 → 本轮立即采纳；
+//   - 有绝对多数但回包不完全一致（例如 2/3 一致）→ 需要连续 2 轮一致，避免 NAT 抖动。
 func (v *mappingVote) observe(serverMappings map[string]string) (string, bool) {
 	if len(serverMappings) == 0 {
 		v.prevCandidate = ""
@@ -359,8 +366,8 @@ func (v *mappingVote) observe(serverMappings map[string]string) (string, bool) {
 		v.streak = 0
 		return "", false
 	}
-	if len(serverMappings) == 1 {
-		// 只有一个服务器有结果：本轮即可采纳（其它服务器可能被墙/超时）
+	if len(serverMappings) == 1 || allSameMapping(serverMappings) {
+		// 唯一回包或全部一致：本轮即可采纳，不再多等一个 keepalive 周期。
 		v.prevCandidate = candidate
 		v.streak = 2
 		return candidate, true
@@ -372,6 +379,24 @@ func (v *mappingVote) observe(serverMappings map[string]string) (string, bool) {
 		v.streak = 1
 	}
 	return candidate, v.streak >= 2
+}
+
+// allSameMapping 判断本轮所有服务器的回包是否完全一致。
+func allSameMapping(serverMappings map[string]string) bool {
+	first := ""
+	for _, m := range serverMappings {
+		if m == "" {
+			continue
+		}
+		if first == "" {
+			first = m
+			continue
+		}
+		if m != first {
+			return false
+		}
+	}
+	return first != ""
 }
 
 // majorityMapping 返回票数最多的 mapping；没有绝对多数（平票）时返回空，
@@ -420,11 +445,14 @@ func endpointFromMapping(mapping string) (Endpoint, bool) {
 type endpointElection struct {
 	mu         sync.Mutex
 	round      int64
+	roundStart time.Time
 	responses  map[string]string // server -> mapping（本轮）
 	vote       mappingVote
 	pending    string // 因最小间隔暂缓采纳的候选
 	lastAdopt  time.Time
 	zeroRounds int
+	// adoptedThisRound 记录本轮是否已经提前采纳过端点（同一轮多个回包只采纳一次）。
+	adoptedThisRound bool
 }
 
 var election = &endpointElection{responses: map[string]string{}}
@@ -438,6 +466,8 @@ func (e *endpointElection) startRound() int64 {
 	}
 	e.round++
 	id := e.round
+	e.roundStart = time.Now()
+	e.adoptedThisRound = false
 	e.responses = map[string]string{}
 	e.mu.Unlock()
 	if adopted != nil {
@@ -447,16 +477,57 @@ func (e *endpointElection) startRound() int64 {
 }
 
 // addResponse 记录某个服务器在本轮的回包 mapping；迟到的旧轮次回包直接忽略。
+//
+// 提速：任意 2 个以上服务器给出相同 mapping（绝对多数）时就立即采纳，
+// 典型家庭 NAT 第一轮响应就能恢复端点；同一轮只提前采纳一次。
 func (e *endpointElection) addResponse(roundID int64, server, mapping string) {
 	if mapping == "" {
 		return
 	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if roundID != e.round {
+		e.mu.Unlock()
 		return
 	}
 	e.responses[server] = mapping
+	var adopt *Endpoint
+	if !e.adoptedThisRound && len(e.responses) >= 2 {
+		// 绝对多数（至少 2 个服务器一致）就提前采纳：典型家庭 NAT 第一轮回包即可恢复端点；
+		// 少数服务器（例如 v4/v6 映射不同）不影响多数票。
+		if candidate := majorityMapping(e.responses); candidate != "" {
+			same := 0
+			for _, m := range e.responses {
+				if m == candidate {
+					same++
+				}
+			}
+			if same >= 2 {
+				if ep, ok := endpointFromMapping(candidate); ok {
+					cur := getEndpoint()
+					if cur != nil && cur.Address == ep.Address {
+						e.adoptedThisRound = true
+					} else if time.Since(e.lastAdopt) >= endpointMinChangeInterval {
+						e.lastAdopt = time.Now()
+						e.adoptedThisRound = true
+						adopt = &ep
+					}
+				}
+			}
+		}
+	}
+	e.mu.Unlock()
+	if adopt != nil {
+		adoptEndpoint(*adopt)
+	}
+}
+
+// roundExpiredAfter 判断当前轮是否「已经过了给回包的时间但一个回包都没有」。
+// 用于把零响应轮的判断从 keepalive 周期（15s）缩短到 5s，实现快速重试。
+func (e *endpointElection) roundExpiredAfter(d time.Duration) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.round > 0 && len(e.responses) == 0 && !e.roundStart.IsZero() &&
+		time.Since(e.roundStart) >= d
 }
 
 // finishRoundLocked 结算上一轮：投票 → 判定采纳条件 → 受最小变更间隔约束。
@@ -915,15 +986,26 @@ func handleSTUN(pkt []byte, from *net.UDPAddr) {
 	election.addResponse(pending.roundID, server, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 }
 
-// stunLoop 每 keepalive 发一轮 Binding 请求：开新轮 → 结算上一轮投票 →
-// 连续零响应时强制重解析服务器地址；同时每秒处理一次最小变更间隔的待采纳端点。
+// stunLoop 向 STUN 服务器发送 Binding 请求并结算投票：
+//   - 启动/失联期间用 3s 快重试，且「3s 内零回包」就被判定为零响应轮，不必等满 keepalive；
+//   - 稳定后按 -keepalive（默认 10s）保活；
+//   - 连续 2 轮零响应即强制重新解析服务器地址（最少间隔 30s，避免阻塞时刷 DNS）；
+//   - 重新解析/零响应后保持 60s 快重试，网络一恢复就能在 3s 内重新发现端点。
 func stunLoop(conn *net.UDPConn) {
+	fastInterval := 3 * time.Second
+	const responseWait = 3 * time.Second
+	var lastForce time.Time
+	var fastUntil time.Time
 	sendRound := func() {
 		roundID := election.startRound()
-		if election.consecutiveZeroRounds() >= 4 {
-			log.Printf("连续 4 轮 STUN 无响应，强制重新解析 STUN 服务器地址")
-			election.resetZeroRounds()
-			serverRes.forceResolve()
+		if z := election.consecutiveZeroRounds(); z >= 2 {
+			fastUntil = time.Now().Add(60 * time.Second)
+			if time.Since(lastForce) >= 30*time.Second {
+				log.Printf("连续 %d 轮 STUN 无响应，强制重新解析 STUN 服务器地址", z)
+				election.resetZeroRounds()
+				lastForce = time.Now()
+				serverRes.forceResolve()
+			}
 		}
 		tx := newTransactionID()
 		req := buildBindingRequest(tx)
@@ -941,19 +1023,28 @@ func stunLoop(conn *net.UDPConn) {
 			_, _ = conn.WriteToUDP(req, srv)
 		}
 	}
-	sendRound()
-	ticker := time.NewTicker(*keepalive)
-	defer ticker.Stop()
-	flush := time.NewTicker(1 * time.Second)
-	defer flush.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			loadFileConfig(false)
-			sendRound()
-		case <-flush.C:
-			election.flushPending()
+	nextInterval := func() time.Duration {
+		lsk := lastStunOKTime()
+		if lsk.IsZero() || election.consecutiveZeroRounds() > 0 ||
+			time.Since(lsk) > 2*(*keepalive) || time.Now().Before(fastUntil) {
+			return fastInterval
 		}
+		return *keepalive
+	}
+	sendRound()
+	nextSend := time.Now().Add(nextInterval())
+	// 1s 心跳：到点发送新轮；或当前轮 5s 无任何回包时提前结算，进入快重试。
+	tick := time.NewTicker(1 * time.Second)
+	defer tick.Stop()
+	for now := range tick.C {
+		if now.Before(nextSend) && !election.roundExpiredAfter(responseWait) {
+			election.flushPending()
+			continue
+		}
+		loadFileConfig(false)
+		sendRound()
+		nextSend = time.Now().Add(nextInterval())
+		election.flushPending()
 	}
 }
 
@@ -1700,8 +1791,8 @@ func writeJSONHTTP(w http.ResponseWriter, code int, v interface{}) {
 //
 // 契约（spec 第 2 节）：
 //
-//	failed   ：UDP socket 不可用 / required 且启动 5 分钟仍无端点 / 曾经成功过但 lastStunOk > 10min
-//	degraded ：端点未发现（未达 failed）、发布失败重试中、HTTP 自检未就绪
+//	failed   ：UDP socket 不可用 / required 且启动 5 分钟仍无端点 / 曾经成功过但 lastStunOk > -stun-failed-after（默认 10min）
+//	degraded ：端点未发现（未达 failed）、STUN 超过 2 个 keepalive 无响应（快速重试中）、发布失败重试中、HTTP 自检未就绪
 //	ok       ：其余
 //
 // required 默认 = DNS 公告板 enabled，或 -require-endpoint 显式开启。
@@ -1711,8 +1802,9 @@ type socketCheck struct {
 }
 
 type stunReadyCheck struct {
-	OK               bool  `json:"ok"`
-	LastOkAgoSeconds int64 `json:"lastOkAgoSeconds"`
+	OK               bool   `json:"ok"`
+	LastOkAgoSeconds int64  `json:"lastOkAgoSeconds"`
+	Detail           string `json:"detail,omitempty"`
 }
 
 type endpointReadyCheck struct {
@@ -1777,9 +1869,12 @@ func readyzHandler(w http.ResponseWriter, r *http.Request) {
 	if !socketOKNow {
 		checks.Socket.Detail = "UDP socket 不可用"
 	}
-	checks.Stun.OK = everStunOK && now.Sub(lsk) <= 10*time.Minute
+	checks.Stun.OK = everStunOK && now.Sub(lsk) <= 2*(*keepalive)
 	if everStunOK {
 		checks.Stun.LastOkAgoSeconds = int64(now.Sub(lsk).Seconds())
+		if !checks.Stun.OK {
+			checks.Stun.Detail = fmt.Sprintf("STUN 已 %ds 无响应（快重试中）", int64(now.Sub(lsk).Seconds()))
+		}
 	}
 	checks.Endpoint.Required = required
 	checks.Endpoint.OK = ep != nil
@@ -1806,15 +1901,15 @@ func readyzHandler(w http.ResponseWriter, r *http.Request) {
 	if required && uptime > 5*time.Minute && ep == nil {
 		failed = append(failed, "要求公网端点但启动 5 分钟仍未发现")
 	}
-	if everStunOK && now.Sub(lsk) > 10*time.Minute {
-		failed = append(failed, "STUN 已超过 10 分钟无响应")
+	if everStunOK && now.Sub(lsk) > *stunFailedAfter {
+		failed = append(failed, fmt.Sprintf("STUN 已超过 %s 无响应", stunFailedAfter.String()))
 	}
 
 	status := "ok"
 	switch {
 	case len(failed) > 0:
 		status = "failed"
-	case ep == nil || pub.LastError != "" || !httpOK:
+	case ep == nil || pub.LastError != "" || !httpOK || (everStunOK && !checks.Stun.OK):
 		status = "degraded"
 	}
 

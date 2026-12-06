@@ -106,6 +106,9 @@ const (
 	announceDnsOkMaxAge    = 15 * time.Minute // 公告板最近成功发布超过该时长 → 主动 reconcile
 	announceReconcileMin   = 60 * time.Second // 两次触发 stun reconcile 的最小间隔
 	stunPunchedEndpointTTL = 120 * time.Second
+	// stunDegradedAfter 是概览页「打洞健康」的展示阈值：stun 已 2 个 keepalive（默认 20s）
+	// 无响应即视为降级（与 stun /readyz 对齐），但端点本身仍按 120s TTL 供客户端使用。
+	stunDegradedAfter = 20 * time.Second
 	corePortCacheTTL       = 30 * time.Second // corePort 缓存有效期
 	adminEventKeep         = 100              // admin-events.json 环形保留条数
 	adminEventDedupe       = 5 * time.Minute  // 相同事件去重窗口，避免循环刷屏
@@ -1301,11 +1304,16 @@ func stunHealthInfo(st map[string]interface{}, fetchErr error, now time.Time) ma
 	}
 	lastOkAge := stunLastOkAge(st, now)
 	out["lastStunOkAgeSeconds"] = lastOkAge
-	healthy := str(out["endpoint"]) != "" && freshWithin(lastOkAge, stunPunchedEndpointTTL)
+	// 展示阈值与 stun /readyz 对齐：3 个 keepalive（默认 45s）无响应即视为降级；
+	// 打洞端点本身仍按 120s TTL 用于客户端候选（映射在短时间内通常仍有效）。
+	healthy := str(out["endpoint"]) != "" && freshWithin(lastOkAge, stunDegradedAfter)
 	out["healthy"] = healthy
+	out["degraded"] = str(out["endpoint"]) != "" && !healthy && freshWithin(lastOkAge, stunPunchedEndpointTTL)
 	if !healthy {
 		if msg := str(st["lastDnsErr"]); msg != "" {
 			out["error"] = "公告板发布失败：" + msg
+		} else if str(out["endpoint"]) != "" {
+			out["error"] = fmt.Sprintf("STUN 已 %d 秒无响应（快速重试中）", lastOkAge)
 		}
 	}
 	return out

@@ -1,9 +1,10 @@
 package main
 
-// 端点稳定化投票单测：单服务器立即采纳、多服务器需连续 2 轮一致、平票不采纳。
+// 端点稳定化投票单测：单服务器/全体一致首轮采纳；有绝对多数但非全体一致需连续 2 轮；平票不采纳。
 
 import (
 	"testing"
+	"time"
 )
 
 func TestMajorityMapping(t *testing.T) {
@@ -35,10 +36,11 @@ func TestMappingVoteSingleServerAdoptsImmediately(t *testing.T) {
 
 func TestMappingVoteNeedsTwoConsistentRounds(t *testing.T) {
 	var v mappingVote
+	// 3 个服务器：2 票一致 + 1 票不一致，有绝对多数但不是全体一致 → 需要连续 2 轮
 	rounds := []map[string]string{
-		{"a": "1.1.1.1:1000", "b": "1.1.1.1:1000"},
-		{"a": "1.1.1.1:1000", "b": "1.1.1.1:1000"},
-		{"a": "1.1.1.1:1000", "b": "1.1.1.1:1000"},
+		{"a": "1.1.1.1:1000", "b": "1.1.1.1:1000", "c": "2.2.2.2:2000"},
+		{"a": "1.1.1.1:1000", "b": "1.1.1.1:1000", "c": "2.2.2.2:2000"},
+		{"a": "1.1.1.1:1000", "b": "1.1.1.1:1000", "c": "2.2.2.2:2000"},
 	}
 	if candidate, stable := v.observe(rounds[0]); stable || candidate != "1.1.1.1:1000" {
 		t.Fatalf("第 1 轮不应采纳，得到 candidate=%q stable=%v", candidate, stable)
@@ -48,6 +50,17 @@ func TestMappingVoteNeedsTwoConsistentRounds(t *testing.T) {
 	}
 	if _, stable := v.observe(rounds[2]); !stable {
 		t.Fatal("持续一致应保持采纳")
+	}
+}
+
+func TestMappingVoteUnanimousAdoptsImmediately(t *testing.T) {
+	var v mappingVote
+	// 所有服务器一致（典型家庭 NAT）：首轮就应立即采纳，避免重启后多等 15s。
+	candidate, stable := v.observe(map[string]string{
+		"a": "1.1.1.1:1000", "b": "1.1.1.1:1000", "c": "1.1.1.1:1000",
+	})
+	if !stable || candidate != "1.1.1.1:1000" {
+		t.Fatalf("全体一致应首轮采纳，得到 candidate=%q stable=%v", candidate, stable)
 	}
 }
 
@@ -63,19 +76,15 @@ func TestMappingVoteRejectsFlapping(t *testing.T) {
 	}
 }
 
-func TestMappingVoteChangeRequiresTwoRounds(t *testing.T) {
+func TestMappingVoteChangeAdoptsImmediatelyWhenUnanimous(t *testing.T) {
 	var v mappingVote
 	// 先稳定到 A
-	_, _ = v.observe(map[string]string{"a": "1.1.1.1:1000", "b": "1.1.1.1:1000"})
 	if _, stable := v.observe(map[string]string{"a": "1.1.1.1:1000", "b": "1.1.1.1:1000"}); !stable {
 		t.Fatal("A 应已采纳")
 	}
-	// 端点变到 B：第 1 轮不采纳，第 2 轮才采纳
-	if candidate, stable := v.observe(map[string]string{"a": "3.3.3.3:3000", "b": "3.3.3.3:3000"}); stable || candidate != "3.3.3.3:3000" {
-		t.Fatalf("B 第 1 轮不应采纳，得到 candidate=%q stable=%v", candidate, stable)
-	}
+	// 端点变到 B 且所有服务器一致：应立即采纳（重启/换网后尽快恢复）
 	if candidate, stable := v.observe(map[string]string{"a": "3.3.3.3:3000", "b": "3.3.3.3:3000"}); !stable || candidate != "3.3.3.3:3000" {
-		t.Fatalf("B 第 2 轮应采纳，得到 candidate=%q stable=%v", candidate, stable)
+		t.Fatalf("全体一致的端点变化应首轮采纳，得到 candidate=%q stable=%v", candidate, stable)
 	}
 }
 
@@ -85,12 +94,36 @@ func TestMappingVoteResetOnZeroResponse(t *testing.T) {
 	if candidate, stable := v.observe(nil); stable || candidate != "" {
 		t.Fatalf("零响应轮应清空候选，得到 candidate=%q stable=%v", candidate, stable)
 	}
-	// 零响应后再出现一轮不足以采纳，需要重新连续 2 轮
-	if _, stable := v.observe(map[string]string{"a": "1.1.1.1:1000", "b": "1.1.1.1:1000"}); stable {
-		t.Fatal("零响应清零后单轮不应采纳")
+	// 零响应后再出现全体一致的回包：应立刻恢复采纳（快速重试的目标）
+	if candidate, stable := v.observe(map[string]string{"a": "1.1.1.1:1000", "b": "1.1.1.1:1000"}); !stable || candidate != "1.1.1.1:1000" {
+		t.Fatalf("零响应清零后全体一致应首轮采纳，得到 candidate=%q stable=%v", candidate, stable)
 	}
-	if _, stable := v.observe(map[string]string{"a": "1.1.1.1:1000", "b": "1.1.1.1:1000"}); !stable {
-		t.Fatal("连续 2 轮后应采纳")
+}
+
+func TestEndpointElectionRoundExpiredAfter(t *testing.T) {
+	e := &endpointElection{responses: map[string]string{}}
+	// 没开轮之前不算过期
+	if e.roundExpiredAfter(time.Second) {
+		t.Fatal("未开始轮次不应判过期")
+	}
+	e.startRound()
+	// 刚开轮、还没到等待时间：不算过期
+	if e.roundExpiredAfter(5 * time.Second) {
+		t.Fatal("等待时间内不应判过期")
+	}
+	// 模拟已经过了等待时间且没有任何回包
+	e.mu.Lock()
+	e.roundStart = time.Now().Add(-6 * time.Second)
+	e.mu.Unlock()
+	if !e.roundExpiredAfter(5 * time.Second) {
+		t.Fatal("等待时间后零回包应判过期（用于 5s 快速重试）")
+	}
+	// 有回包就不算过期
+	e.mu.Lock()
+	e.responses["srv"] = "1.1.1.1:1000"
+	e.mu.Unlock()
+	if e.roundExpiredAfter(5 * time.Second) {
+		t.Fatal("有回包时不应判过期")
 	}
 }
 

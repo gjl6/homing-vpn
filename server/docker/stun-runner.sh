@@ -187,8 +187,8 @@ start_child() {
 backoff_saved=0
 next_backoff() {
   case "$backoff_idx" in
-    0) backoff_saved=5 ;;
-    1) backoff_saved=15 ;;
+    0) backoff_saved=2 ;;
+    1) backoff_saved=10 ;;
     *) backoff_saved=60 ;;
   esac
   if [ "$backoff_idx" -lt 2 ]; then

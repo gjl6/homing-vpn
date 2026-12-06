@@ -69,12 +69,13 @@ L0 单次操作 所有 HTTP/命令/文件写带超时、重试、原子写
 
 ### stun
 
-- STUN 服务器解析绕过容器 `/etc/resolv.conf`，直连公共 DNS（默认 223.5.5.5 / 119.29.29.29 / 8.8.8.8），过滤 fake-ip（198.18.0.0/15）等非法结果；每 10min 或连续 4 轮零响应时重新解析；缓存 last-known-good。
-- 端点稳定化：多服务器投票、连续 2 轮一致才采纳、变更最小间隔 5s。
+- STUN 服务器解析绕过容器 `/etc/resolv.conf`，直连公共 DNS（默认 223.5.5.5 / 119.29.29.29 / 8.8.8.8），过滤 fake-ip（198.18.0.0/15）等非法结果；每 10min 或连续 2 轮零响应时重新解析；缓存 last-known-good。
+- 快重试：启动/失联期间 3s 发一轮（稳定后 10s 保活）；单轮 3s 内无任何回包即判定为零响应轮，连续 2 轮零响应约 **15~20s** 内触发重新解析；零响应/重解析后保持 60s 快重试，网络一恢复 **1~3s** 内重新拿到 STUN 响应。
+- 端点采纳：任意 2 个以上服务器给出相同 mapping（绝对多数）当轮立即采纳；全体一致/单服务器当轮采纳；只有多数但回包不一致时才要求连续 2 轮，避免 NAT 抖动。端点变化发布最小间隔 5s。
 - 发布协调器：endpoint.json → notify → on-change-cmd → DNS 全部带超时；失败指数退避重试（2s→5min），成功后继续每 10min 对账重发；`POST /reconcile` 立即触发。
 - UPnP 幂等：查询映射（不支持查询的路由器回退为直接 Add）、端口变化删除旧映射、SIGTERM 删除映射。
 - 中继防护：会话总数/单 IP 上限、buffer 池、UDP 缓冲区。
-- `/readyz` 综合判断：曾成功但 10min 未成功 → failed；启动 5min 仍无端点（需要端点时）→ failed。
+- `/readyz`：STUN 超过 2 个 keepalive（默认 20s）无响应 → degraded（快速重试中，界面约 20s 可见）；超过 `-stun-failed-after`（默认 10min）才 failed（避免网络侧封 STUN 时反复重启打洞进程、打乱仍可用的映射）。
 
 ### admin
 
@@ -150,9 +151,9 @@ sudo bash scripts/fault-inject.sh
 
 | 场景 | 发现问题/检测 | 恢复完成 | 尝试次数 |
 | --- | --- | --- | --- |
-| stun 进程崩溃（kill -9） | stun-runner ≤2s 发现 | 7.8s 新进程启动、38.2s 端点可用 | 1 次拉起 |
-| STUN 服务器部分不可达（重新解析到新 IP） | 72.7s（连续 4~5 轮零响应触发重新解析） | 网络恢复后 14.9s 恢复 STUN 响应 | 1 次重新解析 |
-| STUN 全部服务器不可用（按端口封） | 626s = 10min 阈值 + 3×10s 探测 | 解除封锁后 23.7s 恢复端点 | healthd 重启 stun 1 次（1.7s） |
+| stun 进程崩溃（kill -9） | stun-runner ≤2s 发现 | **2.8s 新进程启动、9.9s 端点可用** | 1 次拉起 |
+| STUN 服务器部分不可达（可重新解析到新 IP） | **17.8s**（连续 2 轮零响应→重新解析） | 解除阻断后 **3.1s** 恢复 STUN 响应 | 1 次重新解析 |
+| STUN 全部服务器不可用（按端口封） | **19.7s 状态降级可见**（2×keepalive，快速重试中） | 解除封锁后 **1.9s** 恢复端点 | 1 次重解析；healthd 重启兜底仍为 10min（重启修不了外部封禁） |
 | core 进程崩溃（kill -9） | runit <1s | 0.16s 新进程、0.52s readyz ok | 1 次拉起 |
 | 隧道接口 homing0 被删 | core reconcile 周期 10s 内 | 9.9s 地址恢复、10.1s readyz+peer 恢复 | 1 轮 reconcile |
 | core iptables 规则被清 | 7.8s（含 readyz 复核） | 同左 | 1 轮 reconcile |
@@ -163,6 +164,7 @@ sudo bash scripts/fault-inject.sh
 | 代理客户端 ip rule 被清 | — | 5.1s | 1 轮 reconcile |
 | admin 的 stun target 漂移 | admin 对账周期 15s 内 | 9.2s | 1 轮对账 |
 
-- healthd 动作上限：连续 4 次动作仍不健康 → failed（之后 5min 探测一次、30min 最多动作一次）；单次动作前的失败计数为连续 3 次探测失败。stun-runner 退避 5/15/60s 后固定 60s；proxy-runner 退避 5/15/60/180/600s 后固定 600s；core/plumber 为每周期无限对账。
+- healthd 动作上限：连续 4 次动作仍不健康 → failed（之后 5min 探测一次、30min 最多动作一次）；单次动作前的失败计数为连续 3 次探测失败。stun-runner 退避 2/10/60s 后固定 60s；proxy-runner 退避 5/15/60/180/600s 后固定 600s；core/plumber 为每周期无限对账。
+- STUN 1.3.0 调优前后对比（同一测试网关）：进程崩溃端点恢复 **38.2s → 9.9s**；链路不可达检测 **72.7s → 17.8s**（恢复 14.9s → 3.1s）；服务器全封时异常可见 **626s → 19.7s**（恢复 23.7s → 1.9s）。
 - 镜像内各组件单测：core / stun / admin / healthd 共 60+ 用例全部通过；`go vet`、交叉构建（linux/amd64、arm64）、`docker compose config`（单容器/分容器）均通过。
 - 已知环境差异：该测试宿主容器内 `/proc/sys` 只读，plumber 的 `rp_filter` 写入会以「提示」形式出现（不影响功能判定），需要在宿主机执行对应的 `sysctl -w` 才能消除。
