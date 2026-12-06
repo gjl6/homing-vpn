@@ -51,15 +51,27 @@ func TestParseHeartbeatStale(t *testing.T) {
 	}
 }
 
-// TestParseHeartbeatNotOK 验证组件自报 ok=false。
+// TestParseHeartbeatNotOK 验证组件自报 ok=false 但心跳新鲜时只算 degraded，不触发重启。
 func TestParseHeartbeatNotOK(t *testing.T) {
 	updated := hbNow.Format(time.RFC3339)
 	res := parseHeartbeat(heartbeatJSON(updated, false, "tun 未就绪"), 45*time.Second, hbNow)
-	if res.OK {
-		t.Fatalf("ok=false 应判失败，实际 %+v", res)
+	if !res.OK || !res.Degraded {
+		t.Fatalf("新鲜的 ok=false 应判 degraded（OK=true），实际 %+v", res)
 	}
 	if !strings.Contains(res.Detail, "tun 未就绪") {
 		t.Fatalf("detail 应包含 lastError，实际 %q", res.Detail)
+	}
+}
+
+// TestParseHeartbeatStaleNotOK 验证 ok=false 且心跳过期仍然判失败（runner 可能已挂）。
+func TestParseHeartbeatStaleNotOK(t *testing.T) {
+	updated := hbNow.Add(-10 * time.Minute).Format(time.RFC3339)
+	res := parseHeartbeat(heartbeatJSON(updated, false, "tun 未就绪"), 45*time.Second, hbNow)
+	if res.OK {
+		t.Fatalf("过期心跳应判失败，实际 %+v", res)
+	}
+	if !strings.Contains(res.Detail, "过期") {
+		t.Fatalf("detail 应说明过期，实际 %q", res.Detail)
 	}
 }
 

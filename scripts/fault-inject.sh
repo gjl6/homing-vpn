@@ -1,5 +1,5 @@
 #!/bin/bash
-# Homing 1.3.0 自愈故障注入测试
+# Homing 1.3.1 自愈故障注入测试
 #
 # 用途：在网关**宿主机**上以 root 运行，验证「进程崩溃 / 接口漂移 / 规则被清 /
 # 组件假死 / 出口 TUN 丢失 / 代理内核被杀 / 端口变更」等场景能否自动恢复。
@@ -69,6 +69,13 @@ sys.exit(0 if any(e.get("component")==sys.argv[1] and e.get("action")==sys.argv[
 }
 plumb_ok() { dexec 'cat /data/health/plumb.json' | grep -q '"ok":true'; }
 proxy_ok() { dexec 'cat /data/health/proxy.json' | grep -q '"ok":true'; }
+admin_readyz_ok() { dexec 'wget -q -T 2 -O - http://127.0.0.1:51822/readyz' | grep -q '"status":"ok"'; }
+stun_endpointfile_match() { local addr
+  addr=$(stun_status | python3 -c 'import sys,json
+d=json.load(sys.stdin)
+print((d.get("current") or {}).get("address",""))' 2>/dev/null)
+  [ -n "$addr" ] && dexec 'cat /data/stun/endpoint.json' | grep -qF "$addr"
+}
 proxy_component_ok() { healthd_status | python3 -c 'import sys,json
 d=json.load(sys.stdin)
 sys.exit(0 if any(c.get("name")=="proxy" and c.get("status")=="ok" for c in d.get("components",[])) else 1)'; }
@@ -277,12 +284,12 @@ ckq '客户端配置注入 probe.host/port 与 selfApi' 'wait_until 10 client_co
 
 # ---------------- T15 最终一致性 ----------------
 log 'T15 最终一致性/状态真实性'
-ckq 'core readyz ok' 'core_readyz'
-ckq 'stun readyz ok 且有新鲜端点' 'stun_ok && stun_has_endpoint'
-ckq 'admin readyz ok' 'dexec "wget -q -T 2 -O - http://127.0.0.1:51822/readyz" | grep -q "\"status\":\"ok\""'
-ckq 'plumb 心跳 ok（rp_filter 只提示不致命）' 'plumb_ok'
+ckq 'core readyz ok' 'wait_until 30 core_readyz'
+ckq 'stun readyz ok 且有新鲜端点' 'wait_until 60 "stun_ok && stun_has_endpoint"'
+ckq 'admin readyz ok' 'wait_until 30 admin_readyz_ok'
+ckq 'plumb 心跳 ok（rp_filter 只提示不致命）' 'wait_until 30 plumb_ok'
 ckq 'healthd 全部组件 ok（90s 内收敛）' 'wait_until 90 healthd_all_ok'
-ckq 'endpoint.json 与 stun current 一致' 'ADDR=$(stun_status | python3 -c "import sys,json;print((json.load(sys.stdin).get(\"current\") or {}).get(\"address\",\"\"))"); dexec "cat /data/stun/endpoint.json" | grep -q "$ADDR"'
+ckq 'endpoint.json 与 stun current 一致' 'wait_until 60 stun_endpointfile_match'
 
 trap - EXIT
 cleanup

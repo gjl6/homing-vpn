@@ -23,12 +23,12 @@
 
 services:
   homing:
-    image: ${HOMING_IMAGE_PREFIX:-}homing:${HOMING_VERSION:-1.3.0}
+    image: ${HOMING_IMAGE_PREFIX:-}homing:${HOMING_VERSION:-1.3.1}
     build:
       context: ./server
       dockerfile: Dockerfile
       args:
-        VERSION: ${HOMING_VERSION:-1.3.0}
+        VERSION: ${HOMING_VERSION:-1.3.1}
         GOPROXY: ${GO_PROXY:-https://proxy.golang.org,direct}
     container_name: homing
     restart: unless-stopped

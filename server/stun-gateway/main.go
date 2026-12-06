@@ -1,4 +1,4 @@
-// gateway-stun: 自研 STUN 打洞 + 隧道 中继 + 端点发布 + 状态接口（1.3.0 自愈版）
+// gateway-stun: 自研 STUN 打洞 + 隧道 中继 + 端点发布 + 状态接口（1.3.1 自愈版）
 //
 //  1. 用同一个 UDP socket 向多个 STUN 服务器查询公网映射：稳定后 15s 保活，
 //     启动/失联期间自动 3s 快重试；STUN 服务器域名直连公共 DNS 解析（绕过容器
@@ -43,7 +43,7 @@ import (
 )
 
 // Version 是组件版本号（/readyz、/status 对外暴露，healthd 据此判定部署版本）。
-const Version = "1.3.0"
+const Version = "1.3.1"
 
 // ---------- STUN 常量 ----------
 const (
@@ -350,7 +350,7 @@ type mappingVote struct {
 
 // observe 记录一轮 server→mapping 结果，返回本轮候选 mapping 与是否达到采纳条件。
 //
-// 采纳规则（1.3.0 起加速）：
+// 采纳规则（1.3.1 起加速）：
 //   - 所有回包一致（典型家庭 NAT：多个 STUN 服务器看到同一公网映射）→ 本轮立即采纳；
 //   - 只有一个服务器回包 → 本轮立即采纳；
 //   - 有绝对多数但回包不完全一致（例如 2/3 一致）→ 需要连续 2 轮一致，避免 NAT 抖动。
@@ -1637,7 +1637,7 @@ type statusResp struct {
 	V6Endpoint   string   `json:"v6Endpoint"`
 	V6Candidates []v6Cand `json:"v6Candidates"`
 
-	// 发布协调器状态（1.3.0 自愈：管理端/healthd 据此判定发布是否落后）
+	// 发布协调器状态（1.3.1 自愈：管理端/healthd 据此判定发布是否落后）
 	LastPublish        string `json:"lastPublish"`
 	LastPublishedValue string `json:"lastPublishedValue"`
 	LastPublishError   string `json:"lastPublishError"`

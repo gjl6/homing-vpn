@@ -2,9 +2,9 @@ package main
 
 // /readyz 与 /api/status 的健康状态输出。
 //
-// /readyz 契约（1.3.0）：
+// /readyz 契约（1.3.1）：
 //
-//	{"status":"ok|failed","component":"core","version":"1.3.0","checks":{
+//	{"status":"ok|failed","component":"core","version":"1.3.1","checks":{
 //	   "iface":{"ok":true,"detail":""},"wg":{"ok":true},"addrs":{"ok":true},
 //	   "nat":{"ok":true},"forwarding":{"ok":true},"probe":{"ok":true}},
 //	 "lastReconcile":"...","reconcileErrors":0,"probePort":51824}

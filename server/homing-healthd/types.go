@@ -17,7 +17,7 @@ package main
 import "time"
 
 // Version 与其它 Homing 组件保持一致的版本号。
-const Version = "1.3.0"
+const Version = "1.3.1"
 
 // 组件状态三档：ok 正常 / degraded 可告警但不重启 / failed 触发重启。
 const (

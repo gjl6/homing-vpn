@@ -1,12 +1,12 @@
-# 自愈与健康检查（1.3.0）
+# 自愈与健康检查（1.3.1）
 
-本文说明 Homing 网关在 1.3.0 引入的功能级自愈机制、各组件的健康契约、故障注入验收方式与已知限制。
+本文说明 Homing 网关在 1.3.1 引入的功能级自愈机制、各组件的健康契约、故障注入验收方式与已知限制。
 
 ## 1. 为什么需要
 
 1.2.x 的监督只到「进程是否退出」：runit/docker 会把崩溃的进程拉起来，但**进程活着、功能已经坏了**的场景（DNS 变成 fake-ip 导致打洞永远失败、内核接口被删、iptables 规则被清、mihomo 挂死、plumber 规则被外部清空、core API 假死、公告板发布失败）没有任何自动恢复，状态页也仍然显示"正常"。
 
-1.3.0 把自愈拆成三层：
+1.3.1 把自愈拆成三层：
 
 ```
 L3 监督层  homing-healthd   连续功能性失败才重启；退避 + 熔断 + 事件
@@ -33,7 +33,7 @@ L0 单次操作 所有 HTTP/命令/文件写带超时、重试、原子写
 示例：
 
 ```json
-{"status":"ok","component":"core","version":"1.3.0","checks":{
+{"status":"ok","component":"core","version":"1.3.1","checks":{
   "iface":{"ok":true,"detail":""},"wg":{"ok":true},"addrs":{"ok":true},
   "nat":{"ok":true},"forwarding":{"ok":true,"detail":"IPv6 转发实际值 \"0\"（期望 1）"},
   "probe":{"ok":true}},"lastReconcile":"2026-12-06T00:39:29+08:00","reconcileErrors":0}
@@ -51,6 +51,8 @@ L0 单次操作 所有 HTTP/命令/文件写带超时、重试、原子写
 ## 3. healthd 行为
 
 - 探测周期 10s（`SELFHEAL_PROBE_INTERVAL` 可调）；连续 3 次失败才动作（HTTP 超时/503、心跳过期）。
+- 心跳语义（1.3.1 起）：plumber/proxy 心跳**新鲜但 ok=false** 时只判 `degraded`，不重启——此时 runner 进程还活着，正在按自己的退避策略重试（mihomo 起不来时 5/15/60/180/600s），healthd 再重启只会重置退避、造成重启风暴。只有心跳过期/缺失/损坏才触发重启。
+- 动作后会再用 `sv status`（all 模式）或容器状态（split 模式）复核真实状态；`sv start` 在「服务已被 runsv 自动拉起」等竞态下的非 0 退出不会误报失败、不会无谓重试。
 - 动作：单容器 `sv -w 10 force-stop <svc>` + `sv start <svc>`（对 SIGSTOP 假死也有效）；分容器 `docker restart <container>`。
 - 退避：15s → 45s → 2min → 5min；连续第 4 次动作后标 failed，降为 5min 探测、30min 最多动作一次；连续健康 10min 清零。
 - 启动宽限 60s；`SELFHEAL_DRY_RUN=1` 只记录不动作；`SELFHEAL_ENABLED=0` 只探测告警。
@@ -134,7 +136,7 @@ sudo bash scripts/fault-inject.sh
 | 改坏 stun target 配置 | admin 自愈循环在 60s 内纠正 |
 | 客户端配置 | `probe.host/port`、`selfApi` 与当前网段一致 |
 
-1.3.0 在测试网关（Debian 12，单容器，host 网络，150% 缩放桌面客户端此前已联调）上的实测结果见发布说明。
+1.3.1 在测试网关（Debian 12，单容器，host 网络，150% 缩放桌面客户端此前已联调）上的实测结果见发布说明。
 
 ## 7. 已知限制
 
@@ -142,11 +144,12 @@ sudo bash scripts/fault-inject.sh
 - 分容器模式下 healthd 需要 `docker.sock` 与 `docker` CLI（镜像已内置）；未启用出口时不会要求 plumb/proxy 心跳。
 - IPv6 隧道依赖宿主机开启 IPv6 forwarding；容器通常无权修改，`/readyz` 只记录提示（不影响 IPv4 就绪）。
 - 容器内无法改宿主 `rp_filter` 时，plumber 会给出宿主机 sysctl 命令提示，不视为出口失败。
-- remote 代理的上游可用性探测依赖 mihomo `external-controller`（1.3.0 由管理台自动生成配置）；上游不可达时状态为 degraded，是否回退直连由出口配置策略决定（默认 fail-closed）。
+- remote 代理的上游可用性探测依赖 mihomo `external-controller`（1.3.1 由管理台自动生成配置）；上游不可达时状态为 degraded，是否回退直连由出口配置策略决定（默认 fail-closed）。
 
 ## 8. 测试记录
 
 - 2026-12-06 在 Debian 12 测试网关（单容器、host 网络、真实公网 + NAT/UPnP）执行 `scripts/fault-inject.sh`：**34 项全部 PASS（0 FAIL 0 SKIP）**，覆盖进程崩溃、接口删除、iptables 清空、core/admin SIGSTOP、plumber 规则漂移、出口 fail-closed、mihomo 被杀、healthd 自身崩溃、stun target 漂移、隧道端口变更、客户端配置注入与最终状态一致性；测试后隧道端口、出口配置与客户端代理开关均恢复原状。
+- 1.3.1 额外回归（针对「代理/出口组件一直重启」问题）：把 mihomo 二进制移走并 kill 进程，模拟「runner 活着但 mihomo 起不来」——healthd 的 proxy restart 事件数不增加，状态显示 `degraded`（detail「组件运行中、功能未就绪（按自身退避重试）」），管理台出口页显示「代理 异常」；恢复二进制后 proxy 自动恢复 ok。1.3.1 故障注入仍为 34/34 PASS。
 - 恢复时延实测（同一测试网关，单次采样）：
 
 | 场景 | 发现问题/检测 | 恢复完成 | 尝试次数 |
@@ -165,6 +168,6 @@ sudo bash scripts/fault-inject.sh
 | admin 的 stun target 漂移 | admin 对账周期 15s 内 | 9.2s | 1 轮对账 |
 
 - healthd 动作上限：连续 4 次动作仍不健康 → failed（之后 5min 探测一次、30min 最多动作一次）；单次动作前的失败计数为连续 3 次探测失败。stun-runner 退避 2/10/60s 后固定 60s；proxy-runner 退避 5/15/60/180/600s 后固定 600s；core/plumber 为每周期无限对账。
-- STUN 1.3.0 调优前后对比（同一测试网关）：进程崩溃端点恢复 **38.2s → 9.9s**；链路不可达检测 **72.7s → 17.8s**（恢复 14.9s → 3.1s）；服务器全封时异常可见 **626s → 19.7s**（恢复 23.7s → 1.9s）。
+- STUN 1.3.1 调优前后对比（同一测试网关）：进程崩溃端点恢复 **38.2s → 9.9s**；链路不可达检测 **72.7s → 17.8s**（恢复 14.9s → 3.1s）；服务器全封时异常可见 **626s → 19.7s**（恢复 23.7s → 1.9s）。
 - 镜像内各组件单测：core / stun / admin / healthd 共 60+ 用例全部通过；`go vet`、交叉构建（linux/amd64、arm64）、`docker compose config`（单容器/分容器）均通过。
 - 已知环境差异：该测试宿主容器内 `/proc/sys` 只读，plumber 的 `rp_filter` 写入会以「提示」形式出现（不影响功能判定），需要在宿主机执行对应的 `sysctl -w` 才能消除。

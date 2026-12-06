@@ -1628,7 +1628,7 @@ function renderEgressFields() {
 }
 
 function renderEgressStatus(st) {
-  const map = {running: '运行中', exited: '已停止', missing: '未创建', unknown: '未知', 'docker-unavailable': 'Docker 不可用'};
+  const map = {running: '运行中', unhealthy: '异常', exited: '已停止', missing: '未创建', unknown: '未知', 'docker-unavailable': 'Docker 不可用'};
   const mode = st.mode === 'remote' ? 'remote' : 'tun';
   const container = st.container || 'missing';
   const up = st.upstream || null;
@@ -1638,7 +1638,8 @@ function renderEgressStatus(st) {
   ];
   if (mode === 'remote') {
     const pc = st.proxyContainer || 'missing';
-    badges.push('<span class="badge ' + (pc === 'running' ? 'ok' : 'warn') + '">代理 ' + (map[pc] || esc(pc)) + '</span>');
+    const pcCls = pc === 'running' ? 'ok' : (pc === 'unhealthy' ? 'bad' : 'warn');
+    badges.push('<span class="badge ' + pcCls + '">代理 ' + (map[pc] || esc(pc)) + '</span>');
     // 代理心跳（proxy-runner 每 2s 写，20s 新鲜窗口）：ok 绿 / 过期红 / 未知灰
     const age = st.proxyHeartbeatAgeSeconds;
     const fresh = !!st.proxyHeartbeatFresh;

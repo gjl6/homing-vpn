@@ -32,17 +32,16 @@ func readHeartbeat(path string, maxAge time.Duration, now time.Time) ProbeResult
 }
 
 // parseHeartbeat 解析心跳内容并判断新鲜度（抽成纯函数方便单测）。
+//
+// 语义（1.3.1 起）：
+//   - 心跳过期/缺失/格式错误 → 探测失败（进程可能挂了，交给 healthd 重启）；
+//   - 心跳新鲜但 ok=false → 视为 degraded 而不是失败：此时 runner 进程本身活着，
+//     正在按它自己的退避策略重试（例如 mihomo 起不来时 5/15/60/180/600s 重试），
+//     healthd 再重启服务只会重置退避、制造重启风暴，并不会修复外部原因。
 func parseHeartbeat(data []byte, maxAge time.Duration, now time.Time) ProbeResult {
 	var hb heartbeatFile
 	if err := json.Unmarshal(data, &hb); err != nil {
 		return ProbeResult{Detail: "心跳 JSON 解析失败：" + truncate(err.Error(), 120)}
-	}
-	if !hb.OK {
-		msg := hb.LastError
-		if msg == "" {
-			msg = "ok=false"
-		}
-		return ProbeResult{Detail: "组件自报异常：" + truncate(msg, 160)}
 	}
 	if hb.UpdatedAt == "" {
 		return ProbeResult{Detail: "心跳缺少 updatedAt 字段"}
@@ -58,6 +57,13 @@ func parseHeartbeat(data []byte, maxAge time.Duration, now time.Time) ProbeResul
 	}
 	if age > maxAge {
 		return ProbeResult{Detail: fmt.Sprintf("心跳过期 %s（阈值 %s）", age.Round(time.Second), maxAge)}
+	}
+	if !hb.OK {
+		msg := hb.LastError
+		if msg == "" {
+			msg = "ok=false"
+		}
+		return ProbeResult{OK: true, Degraded: true, Detail: "组件运行中、功能未就绪（按自身退避重试）：" + truncate(msg, 160)}
 	}
 	return ProbeResult{OK: true}
 }

@@ -6,7 +6,7 @@
 //  3. 提供客户端管理 API（供 homing-admin 管理台使用）：
 //     /api/client*、/api/admin/interface、/api/admin/userconfig（兼容原管理台调用形状）；
 //  4. 数据持久化：/data/core.json（0600，含服务端私钥与各客户端私钥）；
-//  5. 1.3.0 自愈：周期 reconcile 漂移修复（wireguard.go/reconcile.go）、地址与 NAT 收敛、
+//  5. 1.3.1 自愈：周期 reconcile 漂移修复（wireguard.go/reconcile.go）、地址与 NAT 收敛、
 //     探针回显管理（probe.go）、peer 统计缓存（stats.go）、/readyz 就绪检查（readyz.go）、
 //     /data/core-port 端口公告（启动、端口变更、文件不一致时原子写）。
 //
@@ -35,8 +35,8 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-// Version 是组件版本，随 /readyz、/api/status 暴露，与镜像 1.3.0 保持一致。
-const Version = "1.3.0"
+// Version 是组件版本，随 /readyz、/api/status 暴露，与镜像 1.3.1 保持一致。
+const Version = "1.3.1"
 
 // ---------------- 数据模型 ----------------
 
@@ -788,7 +788,7 @@ func startAPI() {
 	mux := http.NewServeMux()
 	// /healthz 保持 liveness 语义：只要能响应就返回 "ok"，兼容旧健康检查脚本。
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
-	// /readyz 是 1.3.0 新增的功能级就绪检查（读 reconcile 缓存，不 fork 系统命令）。
+	// /readyz 是 1.3.1 新增的功能级就绪检查（读 reconcile 缓存，不 fork 系统命令）。
 	mux.HandleFunc("/readyz", handleReadyz)
 	mux.HandleFunc("/api/auth/password", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: "homing", Value: "ok", Path: "/"})

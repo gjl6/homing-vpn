@@ -4,7 +4,7 @@
 # 用法：
 #   1) .env 里设置：
 #        HOMING_IMAGE_PREFIX=yourname/
-#        HOMING_VERSION=1.3.0
+#        HOMING_VERSION=1.3.1
 #   2) docker login
 #   3) bash scripts/docker-publish.sh
 #
@@ -33,7 +33,7 @@ if [ -z "$PREFIX" ]; then
   exit 1
 fi
 if [ -z "$VERSION" ]; then
-  echo "请先在 .env 设置 HOMING_VERSION（例如 1.3.0）"
+  echo "请先在 .env 设置 HOMING_VERSION（例如 1.3.1）"
   exit 1
 fi
 

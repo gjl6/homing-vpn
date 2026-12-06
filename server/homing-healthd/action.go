@@ -38,6 +38,19 @@ func (r *allRestarter) describe() string {
 	return "all（sv force-stop + start，服务目录 " + r.servicesDir + "）"
 }
 
+// svServiceRunning 查询 runit 服务当前是否处于 run 状态。
+// `sv start` 在「服务已被 runsv 自动拉起」等竞态下可能返回非 0，因此动作是否成功
+// 以 `sv status` 实际状态为准，避免误报失败后反复重试。
+func svServiceRunning(ctx context.Context, dir string) bool {
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	out, err := runCommand(checkCtx, "sv", "status", dir)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(out), "run:")
+}
+
 // restart 先 force-stop 再 start；两步合计 25s 超时，失败重试一次。
 func (r *allRestarter) restart(ctx context.Context, spec componentSpec) (string, error) {
 	dir := filepath.Join(r.servicesDir, spec.Service)
@@ -49,6 +62,19 @@ func (r *allRestarter) restart(ctx context.Context, spec componentSpec) (string,
 		attemptCtx, cancel := context.WithTimeout(ctx, allActionAttemptTimeout)
 		stopOut, stopErr := runCommand(attemptCtx, "sv", "-w", "10", "force-stop", dir)
 		startOut, startErr := runCommand(attemptCtx, "sv", "start", dir)
+		// 以 sv status 的实际状态为准：最多等 2s 让 runsv 把进程拉起来。
+		running := false
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if svServiceRunning(attemptCtx, dir) {
+				running = true
+				break
+			}
+			if time.Now().After(deadline) || attemptCtx.Err() != nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 		cancel()
 		if out := strings.TrimSpace(stopOut); out != "" {
 			outputs = append(outputs, "force-stop: "+out)
@@ -56,7 +82,7 @@ func (r *allRestarter) restart(ctx context.Context, spec componentSpec) (string,
 		if out := strings.TrimSpace(startOut); out != "" {
 			outputs = append(outputs, "start: "+out)
 		}
-		if startErr == nil {
+		if running {
 			return strings.Join(outputs, " | "), nil
 		}
 		lastErr = fmt.Errorf("第 %d 次尝试失败（force-stop: %v；start: %v）", attempt, stopErr, startErr)

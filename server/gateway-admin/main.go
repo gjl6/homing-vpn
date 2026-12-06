@@ -80,21 +80,21 @@ var (
 	proxyStatusPath = proxyDir + "/status.json"
 	// 单容器模式：隧道监听端口由管理台写入，stun runner 读取后决定 -target
 	corePortPath = dataDir + "/core-port"
-	// 1.3.0 自愈：统一健康/心跳目录（healthd、plumber、proxy-runner 都写这里）
+	// 1.3.1 自愈：统一健康/心跳目录（healthd、plumber、proxy-runner 都写这里）
 	healthDir       = dataDir + "/health"
 	adminEventsPath = healthDir + "/admin-events.json"
 	plumbHealthPath = healthDir + "/plumb.json"
 	proxyHealthPath = healthDir + "/proxy.json"
 	// 本机 mihomo 的 external-controller 与密钥（远程代理模式下由管理台生成并探测上游）
 	proxyAPISecretPath = proxyDir + "/api-secret"
-	// healthd 状态接口（自愈控制器，1.3.0 新增组件）
+	// healthd 状态接口（自愈控制器，1.3.1 新增组件）
 	healthdBase = getenv("HEALTHD_STATUS", "http://127.0.0.1:51825")
 	// mihomo external-controller 地址：固定监听本机回环，只允许管理台/runner 访问
 	mihomoAPIBase = getenv("MIHOMO_API", "http://127.0.0.1:19090")
 )
 
-// version 是管理台（以及各组件）统一的版本号，与镜像 1.3.0 对齐。
-const version = "1.3.0"
+// version 是管理台（以及各组件）统一的版本号，与镜像 1.3.1 对齐。
+const version = "1.3.1"
 
 // 自愈节奏与各类超时。
 const (
@@ -259,7 +259,7 @@ func getenv(k, def string) string {
 	return def
 }
 
-// ---------- 1.3.0 通用：原子写 / JSON / 时间与新鲜度 ----------
+// ---------- 1.3.1 通用：原子写 / JSON / 时间与新鲜度 ----------
 
 // writeFileAtomic 原子写文件：同目录临时文件写入 + fsync，再 rename 覆盖目标文件。
 // 目录不存在会自动创建；rename 在同一文件系统内原子完成，读方不会看到写了一半的内容。
@@ -433,7 +433,7 @@ func heartbeatFreshness(path string, m map[string]interface{}, now time.Time, tt
 	return freshWithin(age, ttl), age
 }
 
-// ---------- 1.3.0 自愈：管理台动作事件（/data/health/admin-events.json，环形 100） ----------
+// ---------- 1.3.1 自愈：管理台动作事件（/data/health/admin-events.json，环形 100） ----------
 
 type adminEvent struct {
 	At        string `json:"at"`
@@ -520,7 +520,7 @@ func recentAdminEvents(n int) []adminEvent {
 // 避免 UI 并发保存时写坏 settings/egress/stun 等文件。
 var configWriteMu sync.Mutex
 
-// ---------- 1.3.0 配置事务：文件快照与回滚 ----------
+// ---------- 1.3.1 配置事务：文件快照与回滚 ----------
 
 type fileSnapshot struct {
 	Path   string
@@ -564,7 +564,7 @@ func restoreFileSnapshots(snaps []fileSnapshot) error {
 	return nil
 }
 
-// ---------- 1.3.0 STUN 配置：合并写（保留 target 等未知字段） ----------
+// ---------- 1.3.1 STUN 配置：合并写（保留 target 等未知字段） ----------
 
 // stunConfigFormKeys 是管理台「STUN 运行配置」表单负责的字段；其它字段写回时原样保留。
 var stunConfigFormKeys = []string{"stunServers", "notifyURL", "dns", "v6", "cfToken", "cfZone", "cfRecord"}
@@ -636,7 +636,7 @@ func restoreStunTarget(target string) error {
 	return writeStunConfigMap(cfg)
 }
 
-// ---------- 1.3.0 core 端口缓存（自愈循环每轮刷新，供 corePort() 优先使用） ----------
+// ---------- 1.3.1 core 端口缓存（自愈循环每轮刷新，供 corePort() 优先使用） ----------
 
 var (
 	corePortMu      sync.Mutex
@@ -1280,7 +1280,7 @@ func stunPunchedEndpoints(st map[string]interface{}, now time.Time) []string {
 }
 
 // stunHealthInfo 生成概览页 stunHealth：端点年龄、最近打洞年龄与是否健康。
-// 只作为状态展示，endpointFile 仅作参考（1.3.0 起以 STUN 自身状态为准）。
+// 只作为状态展示，endpointFile 仅作参考（1.3.1 起以 STUN 自身状态为准）。
 func stunHealthInfo(st map[string]interface{}, fetchErr error, now time.Time) map[string]interface{} {
 	out := map[string]interface{}{
 		"endpointAgeSeconds":   -1,
@@ -1346,7 +1346,7 @@ func currentPunched() (string, string, int) {
 	return ip, addr, int(portF)
 }
 
-// ---------- 1.3.0 自愈对账循环（15s，单 goroutine） ----------
+// ---------- 1.3.1 自愈对账循环（15s，单 goroutine） ----------
 
 // readyCheckSnapshot 是核心/STUN readyz 的一次探测结果。
 type readyCheckSnapshot struct {
@@ -1436,7 +1436,7 @@ func httpGetJSON(client *http.Client, rawURL string, headers map[string]string) 
 	return resp.StatusCode, m, b, nil
 }
 
-// probeCoreReadiness 按 1.3.0 契约探测 core /readyz；老版本没有 /readyz 时回退接口探测。
+// probeCoreReadiness 按 1.3.1 契约探测 core /readyz；老版本没有 /readyz 时回退接口探测。
 func probeCoreReadiness() readyCheckSnapshot {
 	now := time.Now()
 	code, m, _, err := httpGetJSON(selfhealHTTPClient, coreBase+"/readyz", nil)
@@ -1478,7 +1478,7 @@ func stunCheckDetail(m map[string]interface{}) string {
 	return strings.Join(parts, "；")
 }
 
-// probeStunReadiness 按 1.3.0 契约探测 stun /readyz；老版本回退 /status 可达性。
+// probeStunReadiness 按 1.3.1 契约探测 stun /readyz；老版本回退 /status 可达性。
 func probeStunReadiness() readyCheckSnapshot {
 	now := time.Now()
 	code, m, _, err := httpGetJSON(selfhealHTTPClient, stunBase+"/readyz", nil)
@@ -2389,7 +2389,7 @@ func handleOverview(w http.ResponseWriter, r *http.Request) {
 	// stunHealth：端点年龄 / 最近打洞年龄 / 是否健康 / 错误原因（UI 概览直接展示，不再静默失败）
 	out["stunHealth"] = stunHealthInfo(stun, stunErr, time.Now())
 	if ep, err := readEndpointFile(); err == nil {
-		// endpointFile 只作参考：1.3.0 起以 STUN 自身状态 + 自愈对账为准。
+		// endpointFile 只作参考：1.3.1 起以 STUN 自身状态 + 自愈对账为准。
 		out["endpointFile"] = ep
 	}
 	// 隧道 实际监听端口（用于和 v6 端口做一致性提示）
@@ -3912,7 +3912,7 @@ type egressRuntimeStatus struct {
 	UpdatedAt      string `json:"updatedAt,omitempty"`
 	Message        string `json:"message,omitempty"`
 
-	// 1.3.0 状态真实性（新增字段，旧 UI 忽略）：
+	// 1.3.1 状态真实性（新增字段，旧 UI 忽略）：
 	// status=ok/degraded/exited/disabled/unknown，degradedReason 说明原因。
 	Status                   string               `json:"status"`
 	DegradedReason           string               `json:"degradedReason,omitempty"`
@@ -4389,7 +4389,7 @@ func egressTunReady(tun string) bool {
 	return err == nil
 }
 
-// egressFileStatus 是 plumber 写的 /data/egress-status.json（1.3.0 起新增 gen/heartbeatAt/tunSrc）。
+// egressFileStatus 是 plumber 写的 /data/egress-status.json（1.3.1 起新增 gen/heartbeatAt/tunSrc）。
 type egressFileStatus struct {
 	Enabled     int    `json:"enabled"`
 	Applied     bool   `json:"applied"`
@@ -4483,7 +4483,11 @@ func egressStatus(cfg egressConfig) egressRuntimeStatus {
 			container = "running"
 		}
 		if cfg.Mode == "remote" {
-			if proxyRunnerRunningNow() {
+			// 心跳新鲜但 ok=false：proxy-runner 活着、mihomo 还没就绪（重启/退避中），
+			// 显示「异常」而不是「运行中」，与 healthd/出口状态保持一致。
+			if proxyHB.Exists && proxyHB.Fresh && !proxyHB.OK {
+				proxyContainer = "unhealthy"
+			} else if proxyRunnerRunningNow() {
 				proxyContainer = "running"
 			} else {
 				proxyContainer = heartbeatContainerState(proxyHB, heartbeatFreshProxy)
@@ -4493,6 +4497,9 @@ func egressStatus(cfg egressConfig) egressRuntimeStatus {
 		container = egressContainerStatus()
 		if cfg.Mode == "remote" {
 			proxyContainer = containerStatus("homing-proxy")
+			if proxyContainer == "running" && proxyHB.Exists && proxyHB.Fresh && !proxyHB.OK {
+				proxyContainer = "unhealthy"
+			}
 		}
 	}
 
@@ -4516,6 +4523,8 @@ func egressStatus(cfg egressConfig) egressRuntimeStatus {
 	case cfg.Mode == "remote" && (proxyContainer == "missing" || proxyContainer == "exited" ||
 		proxyContainer == "unknown" || proxyContainer == "docker-unavailable"):
 		status, reason = "degraded", "本机代理未运行（状态 "+proxyContainer+"）"
+	case cfg.Mode == "remote" && proxyContainer == "unhealthy":
+		status, reason = "degraded", "本机代理进程在运行，但 mihomo/TUN 未就绪（自愈重试中）"+optional(proxyHB.LastError)
 	case !hbValid:
 		status, reason = "degraded", "出口状态心跳文件缺失"
 	case !hbFresh:
@@ -4558,7 +4567,7 @@ func egressStatus(cfg egressConfig) egressRuntimeStatus {
 	return out
 }
 
-// proxyRunnerRunningNow 判断本机 mihomo 是否在运行：优先 1.3.0 心跳文件，兼容旧 /data/proxy/status.json。
+// proxyRunnerRunningNow 判断本机 mihomo 是否在运行：优先 1.3.1 心跳文件，兼容旧 /data/proxy/status.json。
 func proxyRunnerRunningNow() bool {
 	hb := readHeartbeatFile(proxyHealthPath, heartbeatFreshProxy, time.Now())
 	if hb.Exists {
@@ -5042,12 +5051,12 @@ func main() {
 			refreshEgressClients()
 		}
 	}()
-	// 1.3.0 自愈对账循环：单 goroutine，15s 一轮（core 端口/stun target/公告板/心跳/上游探测）
+	// 1.3.1 自愈对账循环：单 goroutine，15s 一轮（core 端口/stun target/公告板/心跳/上游探测）
 	go selfhealLoop()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
-	// 1.3.0 功能健康：/readyz 返回 JSON（ok|degraded 200，failed 503），供 healthd/巡检读取。
+	// 1.3.1 功能健康：/readyz 返回 JSON（ok|degraded 200，failed 503），供 healthd/巡检读取。
 	mux.HandleFunc("/readyz", handleReadyz)
 	mux.HandleFunc("/api/health", requireAuth(handleHealth))
 	mux.HandleFunc("/api/login", handleLogin)

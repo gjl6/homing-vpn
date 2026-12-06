@@ -220,7 +220,7 @@ func TestReadyzContract(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
 		t.Fatalf("readyz 不是合法 JSON: %v", err)
 	}
-	if body["component"] != "core" || body["version"] != "1.3.0" {
+	if body["component"] != "core" || body["version"] != "1.3.1" {
 		t.Fatalf("component/version 字段错误: %v", body)
 	}
 	if body["status"] != "ok" {
@@ -284,7 +284,7 @@ func TestStatusContract(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
 		t.Fatalf("/api/status 不是合法 JSON: %v", err)
 	}
-	// 原有字段必须保留，1.3.0 新增字段也必须存在（只加字段）。
+	// 原有字段必须保留，1.3.1 新增字段也必须存在（只加字段）。
 	for _, key := range []string{
 		"iface", "listenPort", "clients", "peersWithStats", "uptimeSeconds",
 		"version", "ready", "status", "lastReconcile", "reconcileErrors",
@@ -303,7 +303,7 @@ func TestStatusContract(t *testing.T) {
 			t.Fatalf("probe 缺少字段 %q", key)
 		}
 	}
-	if body["version"] != "1.3.0" {
+	if body["version"] != "1.3.1" {
 		t.Fatalf("version = %v", body["version"])
 	}
 }
