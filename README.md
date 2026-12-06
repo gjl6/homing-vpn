@@ -137,9 +137,9 @@ docker-compose.hub.yml     单容器模式（直接拉 Docker Hub 镜像）
 
 镜像：`gjl168168/homing:1.3.0`，`latest` 同版本。
 
-> 1.3.0 已完成构建、单元测试与故障注入测试。如果 Docker Hub 上暂时还没有该 tag（例如维护者推送 token 过期），
-> 可以使用发布附带的离线镜像包（`docker load -i homing-1.3.0.tar.gz`），或直接克隆仓库后用
-> `docker compose -f docker-compose.single.yml up -d --build` 从源码构建。
+> 1.3.0 已完成构建、单元测试与故障注入测试，并已发布到 Docker Hub（`1.3.0` / `latest` 同 digest）。
+> 无法访问 Docker Hub 时，可用发布附带的离线镜像包（`docker load -i homing-1.3.0.tar.gz`），
+> 或克隆仓库后用 `docker compose -f docker-compose.single.yml up -d --build` 从源码构建。
 
 #### docker run（单容器）
 
