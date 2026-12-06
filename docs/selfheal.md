@@ -50,7 +50,7 @@ L0 单次操作 所有 HTTP/命令/文件写带超时、重试、原子写
 
 ## 3. healthd 行为
 
-- 探测周期 5s；连续 3 次失败才动作（HTTP 超时/503、心跳过期）。
+- 探测周期 10s（`SELFHEAL_PROBE_INTERVAL` 可调）；连续 3 次失败才动作（HTTP 超时/503、心跳过期）。
 - 动作：单容器 `sv -w 10 force-stop <svc>` + `sv start <svc>`（对 SIGSTOP 假死也有效）；分容器 `docker restart <container>`。
 - 退避：15s → 45s → 2min → 5min；连续第 4 次动作后标 failed，降为 5min 探测、30min 最多动作一次；连续健康 10min 清零。
 - 启动宽限 60s；`SELFHEAL_DRY_RUN=1` 只记录不动作；`SELFHEAL_ENABLED=0` 只探测告警。
@@ -106,7 +106,7 @@ L0 单次操作 所有 HTTP/命令/文件写带超时、重试、原子写
 | `SELFHEAL_ENABLED` | `1` | `0` 关闭重启动作（只探测告警） |
 | `SELFHEAL_DRY_RUN` | `0` | `1` 只记录事件、不真正重启 |
 | `SELFHEAL_STARTUP_GRACE` | `60s` | 启动宽限期 |
-| `SELFHEAL_PROBE_INTERVAL` | `5s` | 探测周期 |
+| `SELFHEAL_PROBE_INTERVAL` | `10s` | 探测周期 |
 
 宿主机 sysctl 仍建议预置（`net.ipv4.ip_forward=1`；IPv6 需要 `net.ipv6.conf.all.forwarding=1` 才能转发 IPv6 隧道）。容器内 `/proc/sys` 通常只读，core/plumber 会把写入失败降级为提示并在日志/状态中给出宿主机命令。
 
@@ -146,5 +146,23 @@ sudo bash scripts/fault-inject.sh
 ## 8. 测试记录
 
 - 2026-12-06 在 Debian 12 测试网关（单容器、host 网络、真实公网 + NAT/UPnP）执行 `scripts/fault-inject.sh`：**34 项全部 PASS（0 FAIL 0 SKIP）**，覆盖进程崩溃、接口删除、iptables 清空、core/admin SIGSTOP、plumber 规则漂移、出口 fail-closed、mihomo 被杀、healthd 自身崩溃、stun target 漂移、隧道端口变更、客户端配置注入与最终状态一致性；测试后隧道端口、出口配置与客户端代理开关均恢复原状。
+- 恢复时延实测（同一测试网关，单次采样）：
+
+| 场景 | 发现问题/检测 | 恢复完成 | 尝试次数 |
+| --- | --- | --- | --- |
+| stun 进程崩溃（kill -9） | stun-runner ≤2s 发现 | 7.8s 新进程启动、38.2s 端点可用 | 1 次拉起 |
+| STUN 服务器部分不可达（重新解析到新 IP） | 72.7s（连续 4~5 轮零响应触发重新解析） | 网络恢复后 14.9s 恢复 STUN 响应 | 1 次重新解析 |
+| STUN 全部服务器不可用（按端口封） | 626s = 10min 阈值 + 3×10s 探测 | 解除封锁后 23.7s 恢复端点 | healthd 重启 stun 1 次（1.7s） |
+| core 进程崩溃（kill -9） | runit <1s | 0.16s 新进程、0.52s readyz ok | 1 次拉起 |
+| 隧道接口 homing0 被删 | core reconcile 周期 10s 内 | 9.9s 地址恢复、10.1s readyz+peer 恢复 | 1 轮 reconcile |
+| core iptables 规则被清 | 7.8s（含 readyz 复核） | 同左 | 1 轮 reconcile |
+| core 假死（SIGSTOP） | 31.1s（healthd 3×10s 探测 + 动作） | 同左 | healthd 1 次动作 |
+| mihomo 崩溃（kill -9） | proxy-runner ≤2s | 7.9s 新进程、9.9s proxy 心跳 ok | 1 次重启 |
+| mihomo 假死（SIGSTOP） | 3×2s 探测 + 5s TERM 等待 | 17.0s 重启、19.3s 心跳 ok | 1 次重启 |
+| 出口 TUN 丢失 fail-closed | 14.9s（plumber 3×5s） | blackhole 解除：4.9s | 3 轮失败 |
+| 代理客户端 ip rule 被清 | — | 5.1s | 1 轮 reconcile |
+| admin 的 stun target 漂移 | admin 对账周期 15s 内 | 9.2s | 1 轮对账 |
+
+- healthd 动作上限：连续 4 次动作仍不健康 → failed（之后 5min 探测一次、30min 最多动作一次）；单次动作前的失败计数为连续 3 次探测失败。stun-runner 退避 5/15/60s 后固定 60s；proxy-runner 退避 5/15/60/180/600s 后固定 600s；core/plumber 为每周期无限对账。
 - 镜像内各组件单测：core / stun / admin / healthd 共 60+ 用例全部通过；`go vet`、交叉构建（linux/amd64、arm64）、`docker compose config`（单容器/分容器）均通过。
 - 已知环境差异：该测试宿主容器内 `/proc/sys` 只读，plumber 的 `rp_filter` 写入会以「提示」形式出现（不影响功能判定），需要在宿主机执行对应的 `sysctl -w` 才能消除。
