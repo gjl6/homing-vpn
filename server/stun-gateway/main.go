@@ -1,4 +1,4 @@
-// gateway-stun: 自研 STUN 打洞 + 隧道 中继 + 端点发布 + 状态接口（1.3.1 自愈版）
+// gateway-stun: 自研 STUN 打洞 + 隧道 中继 + 端点发布 + 状态接口（1.3.2 版）
 //
 //  1. 用同一个 UDP socket 向多个 STUN 服务器查询公网映射：稳定后 15s 保活，
 //     启动/失联期间自动 3s 快重试；STUN 服务器域名直连公共 DNS 解析（绕过容器
@@ -43,7 +43,7 @@ import (
 )
 
 // Version 是组件版本号（/readyz、/status 对外暴露，healthd 据此判定部署版本）。
-const Version = "1.3.1"
+const Version = "1.3.2"
 
 // ---------- STUN 常量 ----------
 const (
@@ -274,7 +274,14 @@ type Endpoint struct {
 
 var (
 	epMu            sync.Mutex
-	currentEP       *Endpoint
+	currentEP       *Endpoint // 最近一次采纳的端点（任意协议族），只用于保活判断/兼容旧接口
+	lastEPV4        *Endpoint // 最近一次被选举采纳的 IPv4 映射（仅调试用，可能是对称 NAT 的无效映射）
+	lastEPV6        *Endpoint // 最近一次采纳的 IPv6 映射端点（仅作 v6 兜底，绝不写进 v4）
+	verifiedEPV4    *Endpoint // 经 ≥2 台 v4 STUN 服务器一致确认的映射（只有它可以发布到 v4 槽）
+	v4Symmetric     bool      // 观察到 IPv4 对称 NAT：同一轮不同服务器映射互不相同，打洞端点不可用
+	v4ServersSeen   int       // 最近一轮有回包的 v4 STUN 服务器数
+	v4MappingsSeen  int       // 最近一轮看到的 v4 映射种类数（>1 即对称 NAT 特征）
+	lastV4AuditLog  string    // 上一次记录的 v4 审计状态（避免刷日志）
 	firstSeen       time.Time
 	stunOK          int64
 	lastStunOKNanos atomic.Int64 // lastStunOK 的 UnixNano（0=从未成功），避免数据竞争
@@ -282,6 +289,11 @@ var (
 	relayPkts       int64
 	startedAt       = time.Now()
 )
+
+// publishedEndpointTTL 是「已确认、但最近没有再次确认」的端点继续用于发布的时长。
+// STUN 回包可能短时抖动/丢包（尤其是 IPv4），保留一小段时间避免公告板来回翻转；
+// 超过后就不再发布该协议族的端点，等下一次回包重新确认。
+const publishedEndpointTTL = 5 * time.Minute
 
 // markStunOK 记录一次成功的 STUN 响应（原子写，读侧用 lastStunOKTime）。
 func markStunOK(at time.Time) {
@@ -299,6 +311,7 @@ func lastStunOKTime() time.Time {
 }
 
 // adoptEndpoint 采纳稳定化投票确认后的端点：更新当前端点/历史并交给发布协调器。
+// 采纳时按协议族归档：v4 打洞端点与 v6 映射端点分开保存，发布时各走各的槽位。
 func adoptEndpoint(ep Endpoint) {
 	epMu.Lock()
 	old := ""
@@ -314,6 +327,11 @@ func adoptEndpoint(ep Endpoint) {
 		firstSeen = ep.UpdatedAt
 	}
 	currentEP = &ep
+	if ip := net.ParseIP(ep.IP); ip != nil && ip.To4() != nil {
+		lastEPV4 = &ep
+	} else {
+		lastEPV6 = &ep
+	}
 	history = append(history, ep)
 	if len(history) > 50 {
 		history = history[len(history)-50:]
@@ -332,6 +350,153 @@ func getEndpoint() *Endpoint {
 	epMu.Lock()
 	defer epMu.Unlock()
 	return currentEP
+}
+
+// endpointFresh 判断端点是否还在发布有效期内（按最近一次确认时间计算）。
+func endpointFresh(ep *Endpoint, now time.Time) bool {
+	return ep != nil && !ep.UpdatedAt.IsZero() && now.Sub(ep.UpdatedAt) <= publishedEndpointTTL
+}
+
+// publishedV4 返回当前应发布到公告板 v4 槽的端点，只会是 IPv4。
+//
+// 只有「至少 2 台 v4 STUN 服务器看到同一映射」的端点才可信（对称 NAT 下每台服务器
+// 看到的公网端口都不同，这种映射对外不可达，不能发布）；只配置了 1 台 v4 STUN
+// 服务器时无法做多数验证，退化为采纳单回包。
+func publishedV4() string {
+	epMu.Lock()
+	defer epMu.Unlock()
+	if endpointFresh(verifiedEPV4, time.Now()) {
+		return verifiedEPV4.Address
+	}
+	return ""
+}
+
+// publishedV6 返回当前应发布到 v6 槽的端点：优先公网 IPv6 直连地址（IPv6 不需要打洞），
+// 配置未启用 IPv6 直连时回退到最近一次采纳的 IPv6 映射（有效期同 v4）。
+func publishedV6() string {
+	if _, _, ep := currentV6(); ep != "" {
+		return ep
+	}
+	epMu.Lock()
+	defer epMu.Unlock()
+	if endpointFresh(lastEPV6, time.Now()) {
+		return lastEPV6.Address
+	}
+	return ""
+}
+
+// publishedKey 是发布去重键：只有 v4/v6 槽内容发生变化时才需要重写公告板。
+func publishedKey() string { return publishedV4() + "|" + publishedV6() }
+
+// publishedPrimary 返回通知/回调脚本使用的主端点（v4 优先，其次 v6）。
+func publishedPrimary() (string, string) {
+	addr := publishedV4()
+	if addr == "" {
+		addr = publishedV6()
+	}
+	if addr == "" {
+		return "", ""
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return strings.Trim(addr, "[]"), ""
+	}
+	return strings.Trim(host, "[]"), port
+}
+
+// configuredV4Servers 返回当前配置里 IPv4 STUN 服务器的数量。
+func configuredV4Servers() int {
+	n := 0
+	for _, a := range currentServers() {
+		if a.IP.To4() != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// v4PunchStatus 是 /status 里 IPv4 打洞可用性的诊断信息。
+type v4PunchStatus struct {
+	Verified     string `json:"verified,omitempty"` // 已确认可发布的 v4 打洞端点
+	Symmetric    bool   `json:"symmetric"`          // 是否检测到对称 NAT（打洞不可用）
+	ServersSeen  int    `json:"serversSeen"`        // 最近一轮有回包的 v4 STUN 服务器数
+	MappingsSeen int    `json:"mappingsSeen"`       // 最近一轮不同 v4 映射数（>1 即对称 NAT 特征）
+	Detail       string `json:"detail,omitempty"`
+}
+
+func snapshotV4Punch() v4PunchStatus {
+	epMu.Lock()
+	defer epMu.Unlock()
+	st := v4PunchStatus{Symmetric: v4Symmetric, ServersSeen: v4ServersSeen, MappingsSeen: v4MappingsSeen}
+	if endpointFresh(verifiedEPV4, time.Now()) {
+		st.Verified = verifiedEPV4.Address
+	}
+	switch {
+	case st.Symmetric:
+		st.Detail = "检测到 IPv4 对称 NAT（运营商 CGNAT 常见），打洞端点对外不可达，不会发布"
+	case st.Verified != "":
+		st.Detail = "IPv4 打洞端点已由多台 STUN 服务器一致确认"
+	case st.ServersSeen > 0:
+		st.Detail = "IPv4 打洞端点未确认（回包不足 2 台服务器，继续观察）"
+	default:
+		st.Detail = "还没有 IPv4 STUN 回包"
+	}
+	return st
+}
+
+// auditV4RoundLocked 审计上一轮的 IPv4 映射，决定 v4 打洞端点是否可信。
+// configuredV4 是配置里 IPv4 STUN 服务器的数量（由调用方传入，便于单测）。
+// 必须在 election.mu 持有期间调用（内部只加 epMu，与 adoptEndpoint 的锁顺序一致）。
+func (e *endpointElection) auditV4RoundLocked(v4resp map[string]string, configuredV4 int) {
+	counts := map[string]int{}
+	servers := len(v4resp)
+	for _, m := range v4resp {
+		counts[m]++
+	}
+	if servers == 0 {
+		return // 本轮没有 v4 回包：沿用已有状态，不清空已确认端点
+	}
+	best, bestN := "", 0
+	for m, n := range counts {
+		if n > bestN {
+			best, bestN = m, n
+		}
+	}
+	epMu.Lock()
+	v4ServersSeen = servers
+	v4MappingsSeen = len(counts)
+	// 同一轮里 ≥2 种映射且没有任意两台服务器一致 == 对称 NAT 特征：
+	// 不同服务器看到不同公网端口，这种映射只对该服务器方向有效，对外部客户端不可达。
+	symmetric := len(counts) >= 2 && bestN < 2
+	v4Symmetric = symmetric
+	credible := false
+	// 用「配置的 v4 服务器数」和「本轮实际回包数」里较大的那个判断：
+	// 解析还没完成/配置被热加载时，observed 数更可靠。
+	effectiveV4 := configuredV4
+	if servers > effectiveV4 {
+		effectiveV4 = servers
+	}
+	if effectiveV4 <= 1 {
+		credible = best != "" // 只配了一台 v4 STUN 服务器：无法做多数验证，单回包即采纳
+	} else if bestN >= 2 {
+		credible = true
+	}
+	if credible {
+		if ep, ok := endpointFromMapping(best); ok {
+			verifiedEPV4 = &ep
+		}
+	}
+	auditLog := fmt.Sprintf("sym=%v servers=%d mappings=%d verified=%v", symmetric, servers, len(counts), credible)
+	if auditLog != lastV4AuditLog {
+		lastV4AuditLog = auditLog
+		switch {
+		case symmetric:
+			log.Printf("STUN：检测到 IPv4 对称 NAT（单轮 %d 台服务器映射互不相同），IPv4 打洞端点不可发布", len(counts))
+		case credible:
+			log.Printf("STUN：IPv4 打洞端点已确认 %s（%d 台服务器一致）", best, bestN)
+		}
+	}
+	epMu.Unlock()
 }
 
 // ---------- 端点稳定化投票 ----------
@@ -441,18 +606,26 @@ func endpointFromMapping(mapping string) (Endpoint, bool) {
 	}, true
 }
 
-// endpointElection 维护本轮回包、投票状态与最小变更间隔。
+// endpointElection 维护本轮回包、按协议族分开的投票状态与最小变更间隔。
+//
+// 1.3.2 起 v4/v6 分开投票：同一轮里 IPv4 与 IPv6 映射放在同一个投票池里会互相平票
+// （例如 5 台 v4 服务器映射互不相同时，唯一一个 v6 回包也跟着被丢弃），
+// 导致端点选不出来或在 v4/v6 之间乱跳。
 type endpointElection struct {
-	mu         sync.Mutex
-	round      int64
-	roundStart time.Time
-	responses  map[string]string // server -> mapping（本轮）
-	vote       mappingVote
-	pending    string // 因最小间隔暂缓采纳的候选
-	lastAdopt  time.Time
-	zeroRounds int
-	// adoptedThisRound 记录本轮是否已经提前采纳过端点（同一轮多个回包只采纳一次）。
-	adoptedThisRound bool
+	mu          sync.Mutex
+	round       int64
+	roundStart  time.Time
+	responses   map[string]string // server -> mapping（本轮）
+	v4Vote      mappingVote
+	v6Vote      mappingVote
+	pendingV4   string // 因最小间隔暂缓采纳的 v4 候选
+	pendingV6   string
+	lastAdoptV4 time.Time
+	lastAdoptV6 time.Time
+	zeroRounds  int
+	// 本轮是否已提前采纳过某个协议族的端点（同一轮每族只提前采纳一次）。
+	adoptedV4ThisRound bool
+	adoptedV6ThisRound bool
 }
 
 var election = &endpointElection{responses: map[string]string{}}
@@ -460,26 +633,67 @@ var election = &endpointElection{responses: map[string]string{}}
 // startRound 结束上一轮并开始新一轮，返回新轮次 ID。
 func (e *endpointElection) startRound() int64 {
 	e.mu.Lock()
-	var adopted *Endpoint
+	var adopted []Endpoint
 	if e.round > 0 {
 		adopted = e.finishRoundLocked(time.Now())
 	}
 	e.round++
 	id := e.round
 	e.roundStart = time.Now()
-	e.adoptedThisRound = false
+	e.adoptedV4ThisRound = false
+	e.adoptedV6ThisRound = false
 	e.responses = map[string]string{}
 	e.mu.Unlock()
-	if adopted != nil {
-		adoptEndpoint(*adopted)
+	for _, ep := range adopted {
+		adoptEndpoint(ep)
 	}
 	return id
 }
 
+// splitResponsesByFamily 把 server→mapping 按映射地址族拆分（各自投票，避免互相平票）。
+func splitResponsesByFamily(responses map[string]string) (map[string]string, map[string]string) {
+	v4 := make(map[string]string, len(responses))
+	v6 := make(map[string]string, 1)
+	for server, mapping := range responses {
+		ip := endpointIP(mapping)
+		if ip == nil {
+			continue
+		}
+		if ip.To4() != nil {
+			v4[server] = mapping
+		} else {
+			v6[server] = mapping
+		}
+	}
+	return v4, v6
+}
+
+// mappingAgreement 统计 responses 里对某个 mapping 的一致票数与本轮总数。
+func mappingAgreement(responses map[string]string, mapping string) (agree, total int) {
+	for _, m := range responses {
+		total++
+		if m == mapping {
+			agree++
+		}
+	}
+	return agree, total
+}
+
+// familyEndpoint 返回某协议族最近采纳的端点（epMu 保护）。
+func familyEndpoint(fam string) *Endpoint {
+	epMu.Lock()
+	defer epMu.Unlock()
+	if fam == "v6" {
+		return lastEPV6
+	}
+	return lastEPV4
+}
+
 // addResponse 记录某个服务器在本轮的回包 mapping；迟到的旧轮次回包直接忽略。
 //
-// 提速：任意 2 个以上服务器给出相同 mapping（绝对多数）时就立即采纳，
-// 典型家庭 NAT 第一轮响应就能恢复端点；同一轮只提前采纳一次。
+// 提速：某个协议族内已有 ≥2 台服务器给出相同 mapping 时立即采纳，典型家庭 NAT
+// 第一轮回包即可恢复端点；同一轮每族只提前采纳一次。v4 在「多台 v4 服务器」配置下
+// 必须多台一致才采纳——对称 NAT 下每台服务器看到的公网端口不同，那种映射对外不可达。
 func (e *endpointElection) addResponse(roundID int64, server, mapping string) {
 	if mapping == "" {
 		return
@@ -490,27 +704,43 @@ func (e *endpointElection) addResponse(roundID int64, server, mapping string) {
 		return
 	}
 	e.responses[server] = mapping
+	ip := endpointIP(mapping)
+	fam := "v4"
+	if ip != nil && ip.To4() == nil {
+		fam = "v6"
+	}
+	v4resp, v6resp := splitResponsesByFamily(e.responses)
+	resp := v4resp
+	adoptedFlag, lastAdopt := &e.adoptedV4ThisRound, &e.lastAdoptV4
+	if fam == "v6" {
+		resp, adoptedFlag, lastAdopt = v6resp, &e.adoptedV6ThisRound, &e.lastAdoptV6
+	}
 	var adopt *Endpoint
-	if !e.adoptedThisRound && len(e.responses) >= 2 {
-		// 绝对多数（至少 2 个服务器一致）就提前采纳：典型家庭 NAT 第一轮回包即可恢复端点；
-		// 少数服务器（例如 v4/v6 映射不同）不影响多数票。
-		if candidate := majorityMapping(e.responses); candidate != "" {
-			same := 0
-			for _, m := range e.responses {
-				if m == candidate {
-					same++
+	if !*adoptedFlag && len(resp) >= 2 {
+		best, bestN := "", 0
+		for _, m := range resp {
+			n := 0
+			for _, x := range resp {
+				if x == m {
+					n++
 				}
 			}
-			if same >= 2 {
-				if ep, ok := endpointFromMapping(candidate); ok {
-					cur := getEndpoint()
-					if cur != nil && cur.Address == ep.Address {
-						e.adoptedThisRound = true
-					} else if time.Since(e.lastAdopt) >= endpointMinChangeInterval {
-						e.lastAdopt = time.Now()
-						e.adoptedThisRound = true
-						adopt = &ep
-					}
+			if n > bestN {
+				best, bestN = m, n
+			}
+		}
+		credible := bestN >= 2
+		if fam == "v4" && configuredV4Servers() > 1 {
+			credible = bestN >= 2
+		}
+		if credible && best != "" {
+			if ep, ok := endpointFromMapping(best); ok {
+				if cur := familyEndpoint(fam); cur != nil && cur.Address == ep.Address {
+					*adoptedFlag = true
+				} else if time.Since(*lastAdopt) >= endpointMinChangeInterval {
+					*lastAdopt = time.Now()
+					*adoptedFlag = true
+					adopt = &ep
 				}
 			}
 		}
@@ -530,47 +760,72 @@ func (e *endpointElection) roundExpiredAfter(d time.Duration) bool {
 		time.Since(e.roundStart) >= d
 }
 
-// finishRoundLocked 结算上一轮：投票 → 判定采纳条件 → 受最小变更间隔约束。
-func (e *endpointElection) finishRoundLocked(now time.Time) *Endpoint {
+// finishRoundLocked 结算上一轮：按协议族分别投票 → 判定采纳条件 → 受最小变更间隔约束。
+func (e *endpointElection) finishRoundLocked(now time.Time) []Endpoint {
 	if len(e.responses) == 0 {
 		e.zeroRounds++
 		return nil
 	}
 	e.zeroRounds = 0
-	candidate, stable := e.vote.observe(e.responses)
-	if !stable || candidate == "" {
-		return nil
+	v4resp, v6resp := splitResponsesByFamily(e.responses)
+	// 先审计 IPv4 映射：对称 NAT 下的映射对外不可达，不能作为 v4 端点发布。
+	e.auditV4RoundLocked(v4resp, configuredV4Servers())
+	var out []Endpoint
+	settle := func(fam string, resp map[string]string, vote *mappingVote, pending *string, lastAdopt *time.Time, adopted bool) {
+		if adopted || len(resp) == 0 {
+			return
+		}
+		candidate, stable := vote.observe(resp)
+		if !stable || candidate == "" {
+			return
+		}
+		if fam == "v4" && configuredV4Servers() > 1 {
+			if agree, _ := mappingAgreement(resp, candidate); agree < 2 {
+				return
+			}
+		}
+		ep, ok := endpointFromMapping(candidate)
+		if !ok {
+			return
+		}
+		if cur := familyEndpoint(fam); cur != nil && cur.Address == ep.Address {
+			*pending = ""
+			return
+		}
+		if now.Sub(*lastAdopt) < endpointMinChangeInterval {
+			// 变更太频繁：先记下候选，等最小间隔后再采纳
+			*pending = candidate
+			return
+		}
+		*lastAdopt = now
+		*pending = ""
+		out = append(out, ep)
 	}
-	ep, ok := endpointFromMapping(candidate)
-	if !ok {
-		return nil
-	}
-	if cur := getEndpoint(); cur != nil && cur.Address == ep.Address {
-		e.pending = ""
-		return nil
-	}
-	if now.Sub(e.lastAdopt) < endpointMinChangeInterval {
-		// 变更太频繁：先记下候选，等最小间隔后再采纳
-		e.pending = candidate
-		return nil
-	}
-	e.lastAdopt = now
-	e.pending = ""
-	return &ep
+	settle("v4", v4resp, &e.v4Vote, &e.pendingV4, &e.lastAdoptV4, e.adoptedV4ThisRound)
+	settle("v6", v6resp, &e.v6Vote, &e.pendingV6, &e.lastAdoptV6, e.adoptedV6ThisRound)
+	return out
 }
 
 // flushPending 应用排队等待最小发布间隔的候选端点（每秒调用一次）。
 func (e *endpointElection) flushPending() {
 	e.mu.Lock()
-	if e.pending == "" || time.Since(e.lastAdopt) < endpointMinChangeInterval {
-		e.mu.Unlock()
-		return
+	now := time.Now()
+	var adopt []Endpoint
+	apply := func(pending *string, lastAdopt *time.Time) {
+		if *pending == "" || now.Sub(*lastAdopt) < endpointMinChangeInterval {
+			return
+		}
+		candidate := *pending
+		*pending = ""
+		*lastAdopt = now
+		if ep, ok := endpointFromMapping(candidate); ok {
+			adopt = append(adopt, ep)
+		}
 	}
-	candidate := e.pending
-	e.pending = ""
-	e.lastAdopt = time.Now()
+	apply(&e.pendingV4, &e.lastAdoptV4)
+	apply(&e.pendingV6, &e.lastAdoptV6)
 	e.mu.Unlock()
-	if ep, ok := endpointFromMapping(candidate); ok {
+	for _, ep := range adopt {
 		adoptEndpoint(ep)
 	}
 }
@@ -966,13 +1221,14 @@ func handleSTUN(pkt []byte, from *net.UDPAddr) {
 	}
 	stunMu.Lock()
 	pending, ok := pendingTx[tx]
-	if ok {
-		delete(pendingTx, tx)
-	}
 	stunMu.Unlock()
 	if !ok {
 		return
 	}
+	// 注意：这里不能删除 pendingTx——同一轮里多台 STUN 服务器的回包共用同一个事务 ID，
+	// 只有把它们全部计入投票才能做多数/一致性判断（1.3.2 修复：之前第一台回包就删事务，
+	// 导致每轮只剩 1 票、端点实际上是在各服务器映射之间随机跳）。
+	// 过期事务由 sendRound 每轮统一清理。
 	ip, port, ok := parseMapped(pkt)
 	if !ok || ip == nil || ip.IsUnspecified() || port <= 0 {
 		return
@@ -1175,36 +1431,93 @@ func currentV6() (addr string, port int, endpoint string) {
 	return addr, port, "[" + addr + "]:" + strconv.Itoa(port)
 }
 
-// recordValue 按模板生成 DNS 记录内容；ts 用「发布时刻」，保证重试时的值
-// 和时间戳一致（不会出现旧值配新时间）。
-func recordValue(d dnsConfig, endpoint string, ts time.Time) string {
+// splitEndpointParts 拆出 "ip:port" / "[v6]:port" 的 host 与 port（空值返回空串）。
+func splitEndpointParts(endpoint string) (string, string) {
+	if endpoint == "" {
+		return "", ""
+	}
+	host, port, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return strings.Trim(endpoint, "[]"), ""
+	}
+	return strings.Trim(host, "[]"), port
+}
+
+// renderRecord 按模板生成公告板记录内容。
+//
+// 槽位语义（1.3.2 起）：
+//   - v4 槽只放 IPv4 打洞端点，没有就留空；
+//   - v6 槽放 IPv6 直连端点（[v6]:隧道端口），配置未启用直连时回退到 v6 映射；
+//   - {{endpoint}} 为兼容旧模板保留，含义等同 {{v4endpoint}}（历史上它就是 v4 打洞端点）；
+//   - {{anyendpoint}} 是 v4 优先、其次 v6 的通用值，供自定义模板使用。
+func renderRecord(d dnsConfig, v4, v6 string, ts time.Time) string {
 	tpl := d.ValueTpl
 	if tpl == "" {
-		tpl = "v1;v4={{endpoint}};ts={{ts}}"
+		tpl = "v1;v4={{endpoint}};v6={{v6endpoint}};ts={{ts}}"
 	}
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	host, port := endpoint, ""
-	if i := strings.LastIndex(endpoint, ":"); i > 0 {
-		host, port = endpoint[:i], endpoint[i+1:]
+	v4host, v4port := splitEndpointParts(v4)
+	v6host, v6port := splitEndpointParts(v6)
+	any := v4
+	if any == "" {
+		any = v6
 	}
-	tpl = strings.ReplaceAll(tpl, "{{endpoint}}", endpoint)
-	tpl = strings.ReplaceAll(tpl, "{{ip}}", host)
-	tpl = strings.ReplaceAll(tpl, "{{port}}", port)
-	tpl = strings.ReplaceAll(tpl, "{{record}}", d.Record)
-	tpl = strings.ReplaceAll(tpl, "{{domain}}", d.Domain)
-	v6addr, v6port, v6ep := currentV6()
-	tpl = strings.ReplaceAll(tpl, "{{v6endpoint}}", v6ep)
-	tpl = strings.ReplaceAll(tpl, "{{v6addr}}", v6addr)
-	tpl = strings.ReplaceAll(tpl, "{{v6port}}", strconv.Itoa(v6port))
-	tpl = strings.ReplaceAll(tpl, "{{ts}}", strconv.FormatInt(ts.Unix(), 10))
+	repl := map[string]string{
+		"{{endpoint}}":    v4,
+		"{{v4endpoint}}":  v4,
+		"{{ip}}":          v4host,
+		"{{port}}":        v4port,
+		"{{v6endpoint}}":  v6,
+		"{{v6addr}}":      v6host,
+		"{{v6port}}":      v6port,
+		"{{anyendpoint}}": any,
+		"{{record}}":      d.Record,
+		"{{domain}}":      d.Domain,
+		"{{ts}}":          strconv.FormatInt(ts.Unix(), 10),
+	}
+	for k, v := range repl {
+		tpl = strings.ReplaceAll(tpl, k, v)
+	}
 	return tpl
 }
 
-// publishDNS 发布 DNS 公告板；ctx 由发布协调器控制 10s 超时。
-func publishDNS(ctx context.Context, d dnsConfig, endpoint string, ts time.Time) error {
-	value := recordValue(d, endpoint, ts)
+// recordValue 用「当前已发布的 v4/v6 端点」渲染公告板记录；ts 用发布时刻，
+// 保证重试时的值和戳一致（不会出现旧值配新时间）。
+func recordValue(d dnsConfig, ts time.Time) string {
+	return renderRecord(d, publishedV4(), publishedV6(), ts)
+}
+
+// recordValueWithEndpoint 渲染时允许覆盖某一个协议族的端点（/publish-test 手动测试用）。
+func recordValueWithEndpoint(d dnsConfig, endpoint string, ts time.Time) string {
+	v4, v6 := publishedV4(), publishedV6()
+	if endpoint != "" {
+		if ip := endpointIP(endpoint); ip != nil && ip.To4() == nil {
+			v6 = endpoint
+		} else {
+			v4 = endpoint
+		}
+	}
+	return renderRecord(d, v4, v6, ts)
+}
+
+// endpointIP 解析 "ip:port" / "[v6]:port" 的 IP 部分（失败返回 nil）。
+func endpointIP(endpoint string) net.IP {
+	host, _, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		host = endpoint
+	}
+	return net.ParseIP(strings.Trim(host, "[]"))
+}
+
+// publishDNS 用当前 v4/v6 端点渲染并发布 DNS 公告板；ctx 由发布协调器控制 10s 超时。
+func publishDNS(ctx context.Context, d dnsConfig, ts time.Time) error {
+	return publishDNSValue(ctx, d, recordValue(d, ts))
+}
+
+// publishDNSValue 发布已经渲染好的记录内容（provider 分发）。
+func publishDNSValue(ctx context.Context, d dnsConfig, value string) error {
 	switch d.Provider {
 	case "cloudflare":
 		return publishCloudflare(ctx, d, value)
@@ -1213,7 +1526,12 @@ func publishDNS(ctx context.Context, d dnsConfig, endpoint string, ts time.Time)
 	case "dnspod":
 		return publishDNSPod(ctx, d, value)
 	case "custom":
-		return publishCustom(ctx, d, endpoint, value, ts)
+		host, port := publishedPrimary()
+		endpoint := ""
+		if host != "" {
+			endpoint = net.JoinHostPort(host, port)
+		}
+		return publishCustom(ctx, d, endpoint, value, time.Now())
 	default:
 		return fmt.Errorf("未知的 DNS provider %q", d.Provider)
 	}
@@ -1550,12 +1868,19 @@ func renderTpl(tpl string, d dnsConfig, endpoint, value string, ts time.Time) st
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	host, port := endpoint, ""
-	if i := strings.LastIndex(endpoint, ":"); i > 0 {
-		host, port = endpoint[:i], endpoint[i+1:]
+	host, port := splitEndpointParts(endpoint)
+	v4, v6 := publishedV4(), publishedV6()
+	v4host, v4port := splitEndpointParts(v4)
+	v6host, v6port := splitEndpointParts(v6)
+	any := v4
+	if any == "" {
+		any = v6
 	}
 	r := strings.NewReplacer(
 		"{{endpoint}}", endpoint, "{{ip}}", host, "{{port}}", port,
+		"{{v4endpoint}}", v4, "{{v4addr}}", v4host, "{{v4port}}", v4port,
+		"{{v6endpoint}}", v6, "{{v6addr}}", v6host, "{{v6port}}", v6port,
+		"{{anyendpoint}}", any,
 		"{{record}}", d.Record, "{{domain}}", d.Domain, "{{value}}", value,
 		"{{ts}}", strconv.FormatInt(ts.Unix(), 10),
 	)
@@ -1637,6 +1962,14 @@ type statusResp struct {
 	V6Endpoint   string   `json:"v6Endpoint"`
 	V6Candidates []v6Cand `json:"v6Candidates"`
 
+	// 实际发布到公告板的端点（1.3.2 起按协议族分开：
+	// v4 只可能是经多台服务器确认的 IPv4 打洞端点；v6 是 IPv6 直连端点，
+	// 未启用直连时回退到 v6 映射）。
+	EndpointV4 string `json:"endpointV4"`
+	EndpointV6 string `json:"endpointV6"`
+	// IPv4 打洞可用性诊断（对称 NAT / 回包不足时 v4 槽会留空）。
+	V4Punch v4PunchStatus `json:"v4Punch"`
+
 	// 发布协调器状态（1.3.1 自愈：管理端/healthd 据此判定发布是否落后）
 	LastPublish        string `json:"lastPublish"`
 	LastPublishedValue string `json:"lastPublishedValue"`
@@ -1690,8 +2023,9 @@ func statusHandler(w http.ResponseWriter, r *http.Request) {
 	v6c := activeV6
 	cfgMu.RUnlock()
 	dnsVal := ""
-	if ep != nil && dcfg.Enabled {
-		dnsVal = recordValue(dcfg, ep.Address, time.Now())
+	endpointV4, endpointV6 := publishedV4(), publishedV6()
+	if dcfg.Enabled && (endpointV4 != "" || endpointV6 != "") {
+		dnsVal = renderRecord(dcfg, endpointV4, endpointV6, time.Now())
 	}
 	v6addr, _, v6ep := currentV6()
 	dnsOK, _ := lastDNSOK.Load().(string)
@@ -1728,6 +2062,9 @@ func statusHandler(w http.ResponseWriter, r *http.Request) {
 		V6Address:          v6addr,
 		V6Endpoint:         v6ep,
 		V6Candidates:       v6Candidates(),
+		EndpointV4:         endpointV4,
+		EndpointV6:         endpointV6,
+		V4Punch:            snapshotV4Punch(),
 		LastPublish:        lastPub,
 		LastPublishedValue: lastPubValue,
 		LastPublishError:   pub.LastError,
@@ -1759,8 +2096,9 @@ func publishTestHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	value := req.Value
 	if value == "" {
-		if ep := getEndpoint(); ep != nil {
-			value = ep.Address
+		value = publishedV4()
+		if value == "" {
+			value = publishedV6()
 		}
 	}
 	if value == "" {
@@ -1768,8 +2106,9 @@ func publishTestHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ts := time.Now()
+	rendered := recordValueWithEndpoint(d, value, ts)
 	ctx, cancel := context.WithTimeout(context.Background(), dnsPublishTimeout)
-	err := publishDNS(ctx, d, value, ts)
+	err := publishDNSValue(ctx, d, rendered)
 	cancel()
 	if err != nil {
 		lastDNSErr.Store(err.Error())
@@ -1778,7 +2117,7 @@ func publishTestHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	lastDNSErr.Store("")
 	lastDNSOK.Store(time.Now().Format(time.RFC3339))
-	writeJSONHTTP(w, 200, map[string]interface{}{"ok": true, "provider": d.Provider, "record": d.Record, "value": recordValue(d, value, ts)})
+	writeJSONHTTP(w, 200, map[string]interface{}{"ok": true, "provider": d.Provider, "record": d.Record, "value": rendered})
 }
 
 func writeJSONHTTP(w http.ResponseWriter, code int, v interface{}) {
@@ -1812,6 +2151,9 @@ type endpointReadyCheck struct {
 	AgeSeconds int64  `json:"ageSeconds"`
 	Required   bool   `json:"required"`
 	Address    string `json:"address,omitempty"`
+	V4         string `json:"v4,omitempty"`
+	V6         string `json:"v6,omitempty"`
+	Detail     string `json:"detail,omitempty"`
 }
 
 type publishReadyCheck struct {
@@ -1841,6 +2183,8 @@ type readyzResp struct {
 	Checks      readyzChecks `json:"checks"`
 	Listen      string       `json:"listen"`
 	Endpoint    string       `json:"endpoint"`
+	EndpointV4  string       `json:"endpointV4,omitempty"`
+	EndpointV6  string       `json:"endpointV6,omitempty"`
 	LastStunOk  string       `json:"lastStunOk"`
 	LastPublish string       `json:"lastPublish"`
 }
@@ -1877,10 +2221,28 @@ func readyzHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	checks.Endpoint.Required = required
-	checks.Endpoint.OK = ep != nil
+	endpointV4, endpointV6 := publishedV4(), publishedV6()
+	hasEndpoint := endpointV4 != "" || endpointV6 != ""
+	checks.Endpoint.OK = hasEndpoint
+	checks.Endpoint.V4 = endpointV4
+	checks.Endpoint.V6 = endpointV6
+	checks.Endpoint.Address = endpointV4
+	if checks.Endpoint.Address == "" {
+		checks.Endpoint.Address = endpointV6
+	}
 	if ep != nil {
 		checks.Endpoint.AgeSeconds = int64(now.Sub(ep.UpdatedAt).Seconds())
-		checks.Endpoint.Address = ep.Address
+	}
+	if endpointV4 == "" {
+		if endpointV6 != "" {
+			if v4 := snapshotV4Punch(); v4.Symmetric {
+				checks.Endpoint.Detail = "IPv4 是对称 NAT（运营商 CGNAT 常见），打洞端点对外不可达所以不发布；IPv4 客户端需要公网映射/中转，IPv6 直连可用"
+			} else {
+				checks.Endpoint.Detail = "IPv4 打洞端点未确认（回包不足/暂时丢失），当前仅有 IPv6 直连端点"
+			}
+		} else {
+			checks.Endpoint.Detail = "还没有可用端点"
+		}
 	}
 	httpOK := (*httpAddr == "" || statusHTTPOK.Load()) && (*publicHTTP == "" || publicHTTPOK.Load())
 	checks.HTTP.OK = httpOK
@@ -1898,7 +2260,7 @@ func readyzHandler(w http.ResponseWriter, r *http.Request) {
 	if !socketOKNow {
 		failed = append(failed, "UDP socket 不可用")
 	}
-	if required && uptime > 5*time.Minute && ep == nil {
+	if required && uptime > 5*time.Minute && !hasEndpoint {
 		failed = append(failed, "要求公网端点但启动 5 分钟仍未发现")
 	}
 	if everStunOK && now.Sub(lsk) > *stunFailedAfter {
@@ -1909,7 +2271,7 @@ func readyzHandler(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case len(failed) > 0:
 		status = "failed"
-	case ep == nil || pub.LastError != "" || !httpOK || (everStunOK && !checks.Stun.OK):
+	case !hasEndpoint || pub.LastError != "" || !httpOK || (everStunOK && !checks.Stun.OK):
 		status = "degraded"
 	}
 
@@ -1919,11 +2281,11 @@ func readyzHandler(w http.ResponseWriter, r *http.Request) {
 		Version:     Version,
 		Checks:      checks,
 		Listen:      actualListenAddr,
+		Endpoint:    checks.Endpoint.Address,
+		EndpointV4:  endpointV4,
+		EndpointV6:  endpointV6,
 		LastStunOk:  formatTimeOrEmpty(lsk),
 		LastPublish: formatTimeOrEmpty(pub.LastPublish),
-	}
-	if ep != nil {
-		resp.Endpoint = ep.Address
 	}
 	code := http.StatusOK
 	if status == "failed" {
@@ -2007,21 +2369,18 @@ var (
 	publicHTTPOK atomic.Bool
 )
 
-// configWatchLoop 每 3s 检查配置与 IPv6 端点变化：配置变更热加载、
-// IPv6 直连地址变化时主动触发一次发布（v4 端口没变也要重发 TXT）。
+// configWatchLoop 每 3s 检查配置与发布端点变化：配置变更热加载；
+// v4/v6 槽内容变化（含 v4/v6 抖动、v6 直连地址变化、端点超过有效期）时触发一次发布。
 func configWatchLoop() {
 	t := time.NewTicker(3 * time.Second)
 	defer t.Stop()
-	lastV6 := ""
+	lastKey := ""
 	for range t.C {
 		loadFileConfig(false)
-		_, _, ep6 := currentV6()
-		if ep6 != lastV6 {
-			changed := ep6 != ""
-			lastV6 = ep6
-			if changed {
-				requestPublish("IPv6 端点变化")
-			}
+		key := publishedKey()
+		if key != lastKey {
+			lastKey = key
+			requestPublish("端点变化")
 		}
 	}
 }
@@ -2031,21 +2390,16 @@ func heartbeatLoop() {
 	t := time.NewTicker(60 * time.Second)
 	defer t.Stop()
 	for range t.C {
-		ep := getEndpoint()
+		v4, v6 := publishedV4(), publishedV6()
 		pub := publishSnapshot()
 		lsk := lastStunOKTime()
 		stunAgo := int64(-1)
 		if !lsk.IsZero() {
 			stunAgo = int64(time.Since(lsk).Seconds())
 		}
-		if ep != nil {
-			log.Printf("心跳：endpoint=%s stunOk=%d 最后STUN=%ds前 relayPkts=%d sessions=%d publishErr=%q",
-				ep.Address, atomic.LoadInt64(&stunOK), stunAgo,
-				atomic.LoadInt64(&relayPkts), relaySessionCount(), pub.LastError)
-		} else {
-			log.Printf("心跳：尚未发现公网端点 stunOk=%d 最后STUN=%ds前 publishErr=%q",
-				atomic.LoadInt64(&stunOK), stunAgo, pub.LastError)
-		}
+		log.Printf("心跳：v4=%q v6=%q stunOk=%d 最后STUN=%ds前 relayPkts=%d sessions=%d publishErr=%q",
+			v4, v6, atomic.LoadInt64(&stunOK), stunAgo,
+			atomic.LoadInt64(&relayPkts), relaySessionCount(), pub.LastError)
 	}
 }
 
@@ -2258,8 +2612,13 @@ func udpPortListening(port int) bool {
 }
 
 type punchStatus struct {
+	// Endpoint/EndpointUpdated 是「IPv4 打洞端点」（本页自检的就是这条链路）；
+	// IPv6 直连不需要打洞，单独放在 EndpointV6 里仅作展示。
 	Endpoint        string        `json:"endpoint"`
 	EndpointUpdated string        `json:"endpointUpdated"`
+	EndpointV4      string        `json:"endpointV4"`
+	EndpointV6      string        `json:"endpointV6"`
+	V4Punch         v4PunchStatus `json:"v4Punch"`
 	StunOK          int64         `json:"stunOk"`
 	MappingChanges  int           `json:"mappingChanges"`
 	Listen          string        `json:"listen"`
@@ -2276,7 +2635,7 @@ type punchStatus struct {
 
 func punchAPIHandler(w http.ResponseWriter, r *http.Request) {
 	epMu.Lock()
-	ep := currentEP
+	epV4 := lastEPV4
 	changes := len(history)
 	epMu.Unlock()
 	sessMu.Lock()
@@ -2297,9 +2656,13 @@ func punchAPIHandler(w http.ResponseWriter, r *http.Request) {
 		UPnP:            upnpSnapshot(),
 		Now:             time.Now().Format("2006-01-02 15:04:05"),
 	}
-	if ep != nil {
-		st.Endpoint = ep.Address
-		st.EndpointUpdated = ep.UpdatedAt.Format("2006-01-02 15:04:05")
+	v4 := publishedV4()
+	v6 := publishedV6()
+	st.EndpointV4, st.EndpointV6 = v4, v6
+	st.Endpoint = v4
+	st.V4Punch = snapshotV4Punch()
+	if epV4 != nil && v4 != "" {
+		st.EndpointUpdated = epV4.UpdatedAt.Format("2006-01-02 15:04:05")
 	}
 	writeJSONHTTP(w, 200, st)
 }
@@ -2392,9 +2755,12 @@ var TOKEN='p'+Math.random().toString(36).slice(2,10);
 document.getElementById('tok').textContent=TOKEN;
 function fmtAge(s){if(s<60)return s+' 秒前';if(s<3600)return Math.floor(s/60)+' 分钟前';if(s<86400)return Math.floor(s/3600)+' 小时前';return Math.floor(s/86400)+' 天前';}
 function render(d){
-  var ep=d.endpoint||'-';
-  document.getElementById('ep').textContent=ep;
-  document.getElementById('epu').textContent=d.endpointUpdated?('更新于 '+d.endpointUpdated):'尚未发现';
+  var ep=d.endpoint||'';
+  var v4=d.v4Punch||{};
+  document.getElementById('ep').textContent=ep||'未发现 IPv4 打洞端点';
+  document.getElementById('epu').textContent=ep
+    ? ('更新于 '+(d.endpointUpdated||'-')+(d.endpointV6?' · IPv6 直连 '+d.endpointV6:''))
+    : ((v4.detail?v4.detail:'尚未发现')+(d.endpointV6?' · IPv6 直连 '+d.endpointV6:''));
   document.getElementById('listen').textContent=d.listen||'-';
   document.getElementById('target').textContent=d.target||'-';
   var wgEl=document.getElementById('wg');
@@ -2417,10 +2783,15 @@ function render(d){
   document.getElementById('relay').textContent=d.relayPackets+' 包';
   document.getElementById('relayk').textContent='活跃会话 '+d.relaySessions;
   document.getElementById('now').textContent=d.now;
-  var host=ep,port='-';
-  if(ep.lastIndexOf(':')>0){port=ep.slice(ep.lastIndexOf(':')+1);host=ep.slice(0,ep.lastIndexOf(':'));}
-  document.getElementById('cmdlinux').textContent="python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.sendto(b\"homing-probe:"+TOKEN+"\",(\""+host+"\","+port+"));print(\"sent\")'";
-  document.getElementById('cmdwin').textContent='$u=New-Object System.Net.Sockets.UdpClient; $b=[Text.Encoding]::ASCII.GetBytes("homing-probe:'+TOKEN+'"); $u.Send($b,$b.Length,"'+host+'",'+port+') | Out-Null; "sent"';
+  if(!ep){
+    document.getElementById('cmdlinux').textContent='需要先有 IPv4 打洞端点才能做外部探测（当前只有 IPv6 直连，IPv6 不需要打洞）';
+    document.getElementById('cmdwin').textContent='';
+  }else{
+    var host=ep,port='-';
+    if(ep.lastIndexOf(':')>0){port=ep.slice(ep.lastIndexOf(':')+1);host=ep.slice(0,ep.lastIndexOf(':'));}
+    document.getElementById('cmdlinux').textContent="python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.sendto(b\"homing-probe:"+TOKEN+"\",(\""+host+"\","+port+"));print(\"sent\")'";
+    document.getElementById('cmdwin').textContent='$u=New-Object System.Net.Sockets.UdpClient; $b=[Text.Encoding]::ASCII.GetBytes("homing-probe:'+TOKEN+'"); $u.Send($b,$b.Length,"'+host+'",'+port+') | Out-Null; "sent"';
+  }
   var probes=d.probes||[];
   var rows='',hasTok=false,hasWg=false,recent=0,nowMs=Date.now();
   for(var i=probes.length-1;i>=0;i--){

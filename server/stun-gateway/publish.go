@@ -18,12 +18,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -43,10 +45,12 @@ var (
 	dnsHTTPClient    = &http.Client{Timeout: dnsAPIHTTPTimeout}
 )
 
-// publishPayload 是 endpoint.json 的内容（保持旧字段兼容管理端）。
+// publishPayload 是 endpoint.json 的内容。
+// 1.3.2 起按协议族分开：v4 只可能是 IPv4 打洞端点，v6 是 IPv6 直连端点（未启用直连时为 v6 映射）。
 type publishPayload struct {
 	Type      string    `json:"type"`
 	V4        string    `json:"v4,omitempty"`
+	V6        string    `json:"v6,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 	Source    string    `json:"source"`
 }
@@ -83,9 +87,8 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 }
 
 // publishRequest 是一次发布意图：协调器总是发布「最新」请求。
+// 发布内容由发布时刻的 v4/v6 端点状态决定（不再固定携带单个 endpoint）。
 type publishRequest struct {
-	Endpoint    Endpoint
-	Value       string
 	Reason      string
 	RequestedAt time.Time
 }
@@ -118,10 +121,10 @@ func setPublishInFlight(inFlight bool) {
 	pubMu.Unlock()
 }
 
-func setPublishSuccess(req publishRequest, at time.Time) {
+func setPublishSuccess(req publishRequest, value string, at time.Time) {
 	pubMu.Lock()
 	pubCur.LastPublish = at
-	pubCur.LastValue = req.Value
+	pubCur.LastValue = value
 	pubCur.LastError = ""
 	pubCur.Retries = 0
 	pubCur.NextRetry = time.Time{}
@@ -169,15 +172,26 @@ func (b *publishBackoffState) reset() {
 // publishReqCh 只保留最新一条待发布请求（容量 1，新的直接替换旧的）。
 var publishReqCh = make(chan publishRequest, 1)
 
-// requestPublish 向发布协调器投递「最新期望端点」；没有端点时忽略。
+// lastRequestedKey 记录最近一次投递的发布内容键（v4|v6），用于把端点抖动去重：
+// 只要 v4/v6 槽内容没变，current 端点来回跳（例如 v4/v6 抖动）就不重复写 DNS。
+var lastRequestedKey atomic.Value // string
+
+// requestPublish 向发布协调器投递一次「按当前 v4/v6 端点发布」的请求：
+//   - 没有任何可用端点时忽略（不发布空记录，保留 DNS 里的旧值直到有新端点）；
+//   - 端点变化类事件只在与上次投递的 v4|v6 键不同时才真正投递；
+//   - 配置热加载 / 手动对账等强制事件总是投递。
 func requestPublish(reason string) {
-	ep := getEndpoint()
-	if ep == nil {
+	key := publishedKey()
+	if key == "|" {
 		return
 	}
+	if reason == "端点变化" {
+		if v := lastRequestedKey.Load(); v != nil && v.(string) == key {
+			return
+		}
+	}
+	lastRequestedKey.Store(key)
 	req := publishRequest{
-		Endpoint:    *ep,
-		Value:       ep.Address,
 		Reason:      reason,
 		RequestedAt: time.Now(),
 	}
@@ -207,13 +221,10 @@ func publishCoordinator() {
 	var nextAttempt time.Time
 
 	newReconcileRequest := func() *publishRequest {
-		ep := getEndpoint()
-		if ep == nil {
+		if publishedKey() == "|" {
 			return nil
 		}
 		return &publishRequest{
-			Endpoint:    *ep,
-			Value:       ep.Address,
 			Reason:      "定期对账重发",
 			RequestedAt: time.Now(),
 		}
@@ -269,7 +280,7 @@ func publishCoordinator() {
 
 		req := *pending
 		setPublishInFlight(true)
-		err := doPublish(req)
+		value, err := doPublish(req)
 		now := time.Now()
 		if err != nil {
 			delay := backoff.failed()
@@ -280,35 +291,33 @@ func publishCoordinator() {
 		}
 		backoff.reset()
 		nextAttempt = time.Time{}
-		setPublishSuccess(req, now)
+		setPublishSuccess(req, value, now)
 		pending = nil
-		log.Printf("端点发布成功：%s（原因：%s）", req.Value, req.Reason)
+		log.Printf("端点发布成功：%s（原因：%s）", value, req.Reason)
 	}
 }
 
 // doPublish 执行一次完整发布：状态文件 → notify → on-change-cmd → DNS。
 // 任一步失败立即返回错误，由协调器退避重试（每步都幂等）。
-func doPublish(req publishRequest) error {
+// 返回最终渲染出的公告板记录内容。
+func doPublish(req publishRequest) (string, error) {
 	publishAt := time.Now()
-	ep := req.Endpoint
-	value := req.Value
-	if value == "" {
-		value = ep.Address
-	}
-
-	// 1) 原子写 endpoint.json
-	if *stateFile != "" {
-		payload := publishPayload{Type: "endpoint", V4: value, UpdatedAt: ep.UpdatedAt, Source: ep.Source}
-		data, err := json.MarshalIndent(payload, "", "  ")
-		if err != nil {
-			return fmt.Errorf("序列化端点状态失败: %w", err)
-		}
-		if err := writeFileAtomic(*stateFile, data, 0o644); err != nil {
-			return fmt.Errorf("写端点状态文件 %s 失败: %w", *stateFile, err)
-		}
-	}
+	v4, v6 := publishedV4(), publishedV6()
 
 	cfg := currentConfig()
+	value := renderRecord(cfg.DNS, v4, v6, publishAt)
+
+	// 1) 原子写 endpoint.json（v4/v6 分槽，管理台/自愈对账读取）
+	if *stateFile != "" {
+		payload := publishPayload{Type: "endpoint", V4: v4, V6: v6, UpdatedAt: publishAt, Source: "stun"}
+		data, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			return "", fmt.Errorf("序列化端点状态失败: %w", err)
+		}
+		if err := writeFileAtomic(*stateFile, data, 0o644); err != nil {
+			return "", fmt.Errorf("写端点状态文件 %s 失败: %w", *stateFile, err)
+		}
+	}
 
 	// 2) notify（ntfy 等）
 	notify := *notifyURL
@@ -316,15 +325,15 @@ func doPublish(req publishRequest) error {
 		notify = cfg.NotifyURL
 	}
 	if notify != "" {
-		if err := postNotify(notify, ep, publishAt); err != nil {
-			return err
+		if err := postNotify(notify, v4, v6, publishAt); err != nil {
+			return "", err
 		}
 	}
 
 	// 3) on-change-cmd（30s 超时）
 	if *onChangeCmd != "" {
-		if err := runOnChangeCmd(*onChangeCmd, ep); err != nil {
-			return err
+		if err := runOnChangeCmd(*onChangeCmd, v4, v6); err != nil {
+			return "", err
 		}
 	}
 
@@ -332,21 +341,28 @@ func doPublish(req publishRequest) error {
 	d := cfg.DNS
 	if d.Enabled && strings.TrimSpace(d.Provider) != "" && strings.TrimSpace(d.Record) != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), dnsPublishTimeout)
-		err := publishDNS(ctx, d, value, publishAt)
+		err := publishDNSValue(ctx, d, value)
 		cancel()
 		if err != nil {
 			lastDNSErr.Store(err.Error())
-			return fmt.Errorf("DNS 发布失败（%s %s）: %w", d.Provider, d.Record, err)
+			return "", fmt.Errorf("DNS 发布失败（%s %s）: %w", d.Provider, d.Record, err)
 		}
 		lastDNSErr.Store("")
 		lastDNSOK.Store(time.Now().Format(time.RFC3339))
 	}
-	return nil
+	return value, nil
 }
 
 // postNotify 发送端点变更通知（10s 超时）。
-func postNotify(notify string, ep Endpoint, at time.Time) error {
-	body := fmt.Sprintf("隧道端点已更新\nv4=%s\n时间=%s", ep.Address, at.Format(time.RFC3339))
+func postNotify(notify, v4, v6 string, at time.Time) error {
+	lines := ""
+	if v4 != "" {
+		lines += "\nv4=" + v4
+	}
+	if v6 != "" {
+		lines += "\nv6=" + v6
+	}
+	body := fmt.Sprintf("隧道端点已更新%s\n时间=%s", lines, at.Format(time.RFC3339))
 	req, err := http.NewRequest("POST", notify, strings.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("构造通知请求失败: %w", err)
@@ -366,14 +382,28 @@ func postNotify(notify string, ep Endpoint, at time.Time) error {
 }
 
 // runOnChangeCmd 执行端点变更命令（30s 超时，超时会杀掉整个进程组）。
-func runOnChangeCmd(command string, ep Endpoint) error {
+// 环境变量：STUN_V4 / STUN_V6 分别是发布用的 v4/v6 端点；STUN_IP/STUN_PORT/STUN_ENDPOINT
+// 兼容旧脚本，取 v4 优先、其次 v6 的主端点。
+func runOnChangeCmd(command, v4, v6 string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), onChangeCmdTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
+	primary := v4
+	if primary == "" {
+		primary = v6
+	}
+	ip, port := "", ""
+	if primary != "" {
+		if host, p, err := net.SplitHostPort(primary); err == nil {
+			ip, port = strings.Trim(host, "[]"), p
+		}
+	}
 	cmd.Env = append(os.Environ(),
-		"STUN_IP="+ep.IP,
-		fmt.Sprintf("STUN_PORT=%d", ep.Port),
-		"STUN_ENDPOINT="+ep.Address,
+		"STUN_IP="+ip,
+		"STUN_PORT="+port,
+		"STUN_ENDPOINT="+primary,
+		"STUN_V4="+v4,
+		"STUN_V6="+v6,
 	)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {

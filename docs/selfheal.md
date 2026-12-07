@@ -1,4 +1,4 @@
-# 自愈与健康检查（1.3.1）
+# 自愈与健康检查（1.3.2）
 
 本文说明 Homing 网关在 1.3.1 引入的功能级自愈机制、各组件的健康契约、故障注入验收方式与已知限制。
 
@@ -33,7 +33,7 @@ L0 单次操作 所有 HTTP/命令/文件写带超时、重试、原子写
 示例：
 
 ```json
-{"status":"ok","component":"core","version":"1.3.1","checks":{
+{"status":"ok","component":"core","version":"1.3.2","checks":{
   "iface":{"ok":true,"detail":""},"wg":{"ok":true},"addrs":{"ok":true},
   "nat":{"ok":true},"forwarding":{"ok":true,"detail":"IPv6 转发实际值 \"0\"（期望 1）"},
   "probe":{"ok":true}},"lastReconcile":"2026-12-06T00:39:29+08:00","reconcileErrors":0}
@@ -150,6 +150,7 @@ sudo bash scripts/fault-inject.sh
 
 - 2026-12-06 在 Debian 12 测试网关（单容器、host 网络、真实公网 + NAT/UPnP）执行 `scripts/fault-inject.sh`：**34 项全部 PASS（0 FAIL 0 SKIP）**，覆盖进程崩溃、接口删除、iptables 清空、core/admin SIGSTOP、plumber 规则漂移、出口 fail-closed、mihomo 被杀、healthd 自身崩溃、stun target 漂移、隧道端口变更、客户端配置注入与最终状态一致性；测试后隧道端口、出口配置与客户端代理开关均恢复原状。
 - 1.3.1 额外回归（针对「代理/出口组件一直重启」问题）：把 mihomo 二进制移走并 kill 进程，模拟「runner 活着但 mihomo 起不来」——healthd 的 proxy restart 事件数不增加，状态显示 `degraded`（detail「组件运行中、功能未就绪（按自身退避重试）」），管理台出口页显示「代理 异常」；恢复二进制后 proxy 自动恢复 ok。1.3.1 故障注入仍为 34/34 PASS。
+- 1.3.2 回归：STUN 投票与端点分槽修复后，在测试网关重复执行含 remote 代理出口的完整故障注入：**34/34 PASS（0 FAIL 0 SKIP）**；另用「只放行 IPv6 STUN 回包、阻断 IPv4 回包」模拟回包丢失：v4 槽在有效期内保留旧值，超过 5 分钟自动清空且不发布；`stun /readyz` 保持 ok（endpoint.detail 提示 IPv4 打洞不可用），恢复 IPv4 回包后 v4 槽自动恢复并重新发布。
 - 恢复时延实测（同一测试网关，单次采样）：
 
 | 场景 | 发现问题/检测 | 恢复完成 | 尝试次数 |
@@ -171,3 +172,12 @@ sudo bash scripts/fault-inject.sh
 - STUN 1.3.1 调优前后对比（同一测试网关）：进程崩溃端点恢复 **38.2s → 9.9s**；链路不可达检测 **72.7s → 17.8s**（恢复 14.9s → 3.1s）；服务器全封时异常可见 **626s → 19.7s**（恢复 23.7s → 1.9s）。
 - 镜像内各组件单测：core / stun / admin / healthd 共 60+ 用例全部通过；`go vet`、交叉构建（linux/amd64、arm64）、`docker compose config`（单容器/分容器）均通过。
 - 已知环境差异：该测试宿主容器内 `/proc/sys` 只读，plumber 的 `rp_filter` 写入会以「提示」形式出现（不影响功能判定），需要在宿主机执行对应的 `sysctl -w` 才能消除。
+
+## 9. 1.3.2：STUN 端点与打洞修复
+
+- **投票修复**：`handleSTUN` 之前收到第一台服务器的回包就删除事务记录，导致同一轮其余服务器的回包全部被丢弃（每轮只有 1 票）。1.3.2 保留事务到轮次结束，所有服务器回包都计入投票。
+- **v4/v6 分族投票**：IPv4 与 IPv6 映射分开投票，避免混合平票（例如 5 台 v4 服务器映射互不相同时，唯一的 v6 回包也跟着被丢弃）。
+- **v4 端点可信度**：只有「至少 2 台 v4 STUN 服务器看到同一映射」时才发布 v4 打洞端点（只配 1 台 v4 服务器时退化为单回包）；同一轮多台服务器映射互不相同 → 判定为对称 NAT，停止发布 v4，并在 `stun /status` 的 `v4Punch` 中给出原因。
+- **分槽发布**：公告板模板变量 `{{endpoint}}`/`{{v4endpoint}}` 只填 IPv4；`{{v6endpoint}}` 填 `[IPv6]:隧道端口` 直连端点（未启用直连时回退 v6 映射）。`/data/stun/endpoint.json` 同步分 `v4`/`v6` 两个字段。
+- **抖动去重**：v4/v6 槽内容没变化（例如端点短暂在 v4/v6 之间翻转）时不重复写 DNS；v4 端点保留 5 分钟有效期，避免回包短暂丢失就把公告板清空。
+- **管理台**：端点候选公网优先、局域网只作兜底；「端点写入」与新客户端默认 Endpoint 不再写成局域网地址；概览页透出 `v4Punch` 原因。

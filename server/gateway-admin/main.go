@@ -93,8 +93,8 @@ var (
 	mihomoAPIBase = getenv("MIHOMO_API", "http://127.0.0.1:19090")
 )
 
-// version 是管理台（以及各组件）统一的版本号，与镜像 1.3.1 对齐。
-const version = "1.3.1"
+// version 是管理台（以及各组件）统一的版本号，与镜像 1.3.2 对齐。
+const version = "1.3.2"
 
 // 自愈节奏与各类超时。
 const (
@@ -109,9 +109,9 @@ const (
 	// stunDegradedAfter 是概览页「打洞健康」的展示阈值：stun 已 2 个 keepalive（默认 20s）
 	// 无响应即视为降级（与 stun /readyz 对齐），但端点本身仍按 120s TTL 供客户端使用。
 	stunDegradedAfter = 20 * time.Second
-	corePortCacheTTL       = 30 * time.Second // corePort 缓存有效期
-	adminEventKeep         = 100              // admin-events.json 环形保留条数
-	adminEventDedupe       = 5 * time.Minute  // 相同事件去重窗口，避免循环刷屏
+	corePortCacheTTL  = 30 * time.Second // corePort 缓存有效期
+	adminEventKeep    = 100              // admin-events.json 环形保留条数
+	adminEventDedupe  = 5 * time.Minute  // 相同事件去重窗口，避免循环刷屏
 )
 
 // processStart 记录进程启动时间：自愈循环尚未跑过时，用启动时长判断 readyz 是否超时。
@@ -1261,26 +1261,56 @@ func stunLastOkAge(st map[string]interface{}, now time.Time) int {
 	return ageSecondsSince(t, now)
 }
 
-// stunPunchedEndpoints 返回 120 秒内仍有效的 STUN 打洞端点（v4 + v6）。
-// 超过 TTL 的"上次映射"已不可信，不能再写进客户端候选列表。
+// stunPunchedEndpoints 返回 120 秒内仍有效的 STUN 发布端点（v4 + v6，按协议族归类）。
+//
+// 1.3.2 起 STUN /status 直接给出 endpointV4 / endpointV6：
+//   - endpointV4 只可能是 IPv4 打洞端点（STUN 打洞只对 IPv4 有意义）；
+//   - endpointV6 是 IPv6 直连端点（未启用直连时回退 v6 映射）。
+//
+// 兼容旧 STUN：没有新字段时回退到 current/v6Endpoint，并按地址族归类，
+// 绝不让 IPv6 地址冒充 v4 端点。超过 TTL 的"上次映射"不可信，不再写进候选。
 func stunPunchedEndpoints(st map[string]interface{}, now time.Time) []string {
 	if st == nil || !freshWithin(stunLastOkAge(st, now), stunPunchedEndpointTTL) {
 		return nil
 	}
-	var out []string
-	if cur := jsonMap(st["current"]); cur != nil {
-		if addr := str(cur["address"]); addr != "" {
-			out = append(out, addr)
+	var v4, v6 string
+	if ep := str(st["endpointV4"]); ep != "" && endpointFamily(ep) == "v4" {
+		v4 = ep
+	}
+	if ep := str(st["endpointV6"]); ep != "" && endpointFamily(ep) == "v6" {
+		v6 = ep
+	}
+	_, hasV4 := st["endpointV4"]
+	_, hasV6 := st["endpointV6"]
+	if !hasV4 && !hasV6 {
+		// 旧版 STUN：只有 current，按地址族归类。
+		if cur := jsonMap(st["current"]); cur != nil {
+			addr := str(cur["address"])
+			if addr != "" {
+				if endpointFamily(addr) == "v6" {
+					v6 = addr
+				} else {
+					v4 = addr
+				}
+			}
 		}
 	}
-	if v6 := str(st["v6Endpoint"]); v6 != "" {
+	if v6 == "" {
+		v6 = str(st["v6Endpoint"])
+	}
+	var out []string
+	if v4 != "" {
+		out = append(out, v4)
+	}
+	if v6 != "" {
 		out = append(out, v6)
 	}
 	return out
 }
 
 // stunHealthInfo 生成概览页 stunHealth：端点年龄、最近打洞年龄与是否健康。
-// 只作为状态展示，endpointFile 仅作参考（1.3.1 起以 STUN 自身状态为准）。
+// 只作为状态展示，endpointFile 仅作参考（1.3.1 起以 STUN 自身状态为准；
+// 1.3.2 起端点按 v4/v6 分槽展示，避免把 IPv6 地址显示成 IPv4 端点）。
 func stunHealthInfo(st map[string]interface{}, fetchErr error, now time.Time) map[string]interface{} {
 	out := map[string]interface{}{
 		"endpointAgeSeconds":   -1,
@@ -1300,11 +1330,39 @@ func stunHealthInfo(st map[string]interface{}, fetchErr error, now time.Time) ma
 		if t, ok := parseRFC3339Loose(str(cur["updated_at"])); ok {
 			out["endpointAgeSeconds"] = ageSecondsSince(t, now)
 		}
-		out["endpoint"] = str(cur["address"])
+	}
+	v4, v6 := str(st["endpointV4"]), str(st["endpointV6"])
+	if _, hasV4 := st["endpointV4"]; !hasV4 {
+		if _, hasV6 := st["endpointV6"]; !hasV6 {
+			// 兼容旧 STUN：从 current 归类。
+			if cur := jsonMap(st["current"]); cur != nil {
+				addr := str(cur["address"])
+				if endpointFamily(addr) == "v6" {
+					v6 = addr
+				} else {
+					v4 = addr
+				}
+			}
+		}
+	}
+	out["endpointV4"], out["endpointV6"] = v4, v6
+	if v4 != "" {
+		out["endpoint"] = v4
+	} else {
+		out["endpoint"] = v6
+	}
+	// IPv4 打洞可用性诊断（1.3.2）：对称 NAT 下 v4 端点会被 STUN 主动留空，
+	// 这里把原因透出给概览页，避免「IPv4 端点未配置」看起来像配置问题。
+	if p := jsonMap(st["v4Punch"]); p != nil {
+		out["v4Symmetric"] = boolv(p["symmetric"])
+		out["v4Detail"] = str(p["detail"])
+		if boolv(p["symmetric"]) {
+			out["error"] = "IPv4 打洞不可用：检测到对称 NAT（运营商 CGNAT 常见）；IPv4 客户端需要公网映射/中转，IPv6 直连可用"
+		}
 	}
 	lastOkAge := stunLastOkAge(st, now)
 	out["lastStunOkAgeSeconds"] = lastOkAge
-	// 展示阈值与 stun /readyz 对齐：3 个 keepalive（默认 45s）无响应即视为降级；
+	// 展示阈值与 stun /readyz 对齐：2 个 keepalive 无响应即视为降级；
 	// 打洞端点本身仍按 120s TTL 用于客户端候选（映射在短时间内通常仍有效）。
 	healthy := str(out["endpoint"]) != "" && freshWithin(lastOkAge, stunDegradedAfter)
 	out["healthy"] = healthy
@@ -1359,7 +1417,9 @@ type readyCheckSnapshot struct {
 // announceSnapshot 是 STUN 公告板（DNS 发布）状态，供 readyz 与 reconcile 触发判断使用。
 type announceSnapshot struct {
 	DNSEnabled        bool
-	Endpoint          string
+	Endpoint          string // v4 优先，其次 v6（仅用于「有没有端点」类判断）
+	EndpointV4        string
+	EndpointV6        string
 	LastDNSOK         string
 	LastDNSErr        string
 	LastTriggerAt     time.Time
@@ -1565,8 +1625,14 @@ func maybeTriggerStunReconcile(st map[string]interface{}, now time.Time) {
 	if reason == "" {
 		if ep, err := readEndpointFile(); err == nil {
 			fileV4 := strings.TrimSpace(str(ep["v4"]))
-			if fileV4 != "" && fileV4 != ann.Endpoint {
-				reason = fmt.Sprintf("端点文件 %s 与 STUN 当前端点 %s 不一致", fileV4, ann.Endpoint)
+			fileV6 := strings.TrimSpace(str(ep["v6"]))
+			switch {
+			case ann.EndpointV4 != "" && fileV4 != ann.EndpointV4:
+				reason = fmt.Sprintf("端点文件 v4=%q 与 STUN 发布端点 %q 不一致", fileV4, ann.EndpointV4)
+			case ann.EndpointV4 == "" && fileV4 != "":
+				reason = fmt.Sprintf("端点文件仍有 v4=%q，但 STUN 已不再发布 IPv4 端点", fileV4)
+			case ann.EndpointV6 != "" && fileV6 != ann.EndpointV6:
+				reason = fmt.Sprintf("端点文件 v6=%q 与 STUN 发布端点 %q 不一致", fileV6, ann.EndpointV6)
 			}
 		}
 	}
@@ -1670,7 +1736,28 @@ func selfhealTick() {
 	sh.proxy = proxyHB
 	if st != nil {
 		sh.announce.DNSEnabled = boolv(st["dnsEnabled"])
-		sh.announce.Endpoint = str(jsonMap(st["current"])["address"])
+		epV4, epV6 := str(st["endpointV4"]), str(st["endpointV6"])
+		if epV4 == "" && epV6 == "" {
+			// 兼容旧版 STUN：从 current 归类，避免把 IPv6 地址当成 v4 端点。
+			if cur := jsonMap(st["current"]); cur != nil {
+				addr := str(cur["address"])
+				if endpointFamily(addr) == "v6" {
+					epV6 = addr
+				} else {
+					epV4 = addr
+				}
+			}
+			if epV6 == "" {
+				epV6 = str(st["v6Endpoint"])
+			}
+		}
+		sh.announce.EndpointV4 = epV4
+		sh.announce.EndpointV6 = epV6
+		if epV4 != "" {
+			sh.announce.Endpoint = epV4
+		} else {
+			sh.announce.Endpoint = epV6
+		}
 		sh.announce.LastDNSOK = str(st["lastDnsOk"])
 		sh.announce.LastDNSErr = str(st["lastDnsErr"])
 	}
@@ -2822,12 +2909,17 @@ func handleClientQR(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(png)
 }
 
-// 把当前选定的端点（按连接方式/优先级）写入 隧道核心全局 host/port（生成的新客户端配置直接可用）
+// 把当前选定的公网端点（按连接方式/优先级）写入 隧道核心全局 host/port（生成的新客户端配置直接可用）。
+// 1.3.2 起只写公网端点：局域网地址不能作为远程客户端的默认 Endpoint，没有公网端点时明确报错。
 func handleApplyEndpoint(w http.ResponseWriter, r *http.Request) {
 	cs := loadConnectSettings()
-	eps := collectConnectEndpoints(cs)
+	eps := collectPublicEndpoints(cs)
 	if len(eps) == 0 {
-		writeJSON(w, 500, map[string]string{"error": "没有可用端点（STUN 未成功且未配置公网直连地址）"})
+		msg := "没有公网端点（STUN 未成功且未填写公网直连地址），无法作为远程客户端的默认 Endpoint"
+		if lan := collectLANEndpoints(); len(lan) > 0 {
+			msg += "；当前只有局域网候选：" + strings.Join(lan, "、")
+		}
+		writeJSON(w, 500, map[string]string{"error": msg})
 		return
 	}
 	addr := eps[0]
@@ -2858,13 +2950,18 @@ func handleApplyEndpoint(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleDNSTest(w http.ResponseWriter, r *http.Request) {
-	// 触发 gateway-stun 立即发布一次（用当前打洞端点）
-	ip, addr, _ := currentPunched()
-	if ip == "" {
-		writeJSON(w, 500, map[string]string{"error": "还没有打洞端点"})
+	// 触发 gateway-stun 立即发布一次：由 STUN 按当前 v4/v6 端点状态渲染模板，
+	// 管理台不再把单个 current 端点塞进去（否则 v6 可能被写进 v4 槽）。
+	st, err := fetchStunStatus()
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "读取 STUN 状态失败：" + err.Error()})
 		return
 	}
-	body, _ := json.Marshal(map[string]string{"value": addr})
+	if str(st["endpointV4"]) == "" && str(st["endpointV6"]) == "" {
+		writeJSON(w, 500, map[string]string{"error": "还没有可用端点（IPv4 打洞 / IPv6 直连都没有）"})
+		return
+	}
+	body, _ := json.Marshal(map[string]string{})
 	req, _ := http.NewRequest("POST", stunBase+"/publish-test", strings.NewReader(string(body)))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := httpClient.Do(req)
@@ -3314,9 +3411,10 @@ func discoveryPreferred(priority string) string {
 	return normalizePriority(priority)
 }
 
-// collectConnectEndpoints 汇总所有候选端点并按优先级排序：
-// STUN 打洞端点（v4/v6）→ 用户填的公网直连地址 → 局域网直连。
-func collectConnectEndpoints(cs connectSettings) []string {
+// collectPublicEndpoints 汇总公网候选端点（按连接方式优先级排序）：
+// STUN 发布端点（IPv4 打洞 / IPv6 直连）→ 用户填的公网直连地址。
+// 局域网地址不在这里——它不能作为远程客户端的默认 Endpoint。
+func collectPublicEndpoints(cs connectSettings) []string {
 	var raw []string
 	seen := map[string]bool{}
 	add := func(s string) {
@@ -3329,27 +3427,87 @@ func collectConnectEndpoints(cs connectSettings) []string {
 	}
 	if cs.StunEnabled {
 		if st, err := fetchStunStatus(); err == nil {
-			// 打洞端点只在 lastStunOk 120 秒内才可信；过期的上次映射不再写入候选。
+			// 端点只在 lastStunOk 120 秒内才可信；过期的上次映射不再写入候选。
 			for _, ep := range stunPunchedEndpoints(st, time.Now()) {
 				add(ep)
-			}
-			if listen, _ := st["listen"].(string); listen != "" {
-				if port := listenPortOf(listen); port > 0 {
-					if ip := localEgressIP(); ip != "" {
-						add(net.JoinHostPort(ip, strconv.Itoa(port)))
-					}
-				}
 			}
 		}
 	}
 	port := corePort()
 	add(normalizePublicEndpoint(cs.PublicV4, port))
 	add(normalizePublicEndpoint(cs.PublicV6, port))
-	// 局域网内直连隧道核心（STUN/公网模式下也可用）
-	if ip := localEgressIP(); ip != "" {
-		add(net.JoinHostPort(ip, strconv.Itoa(port)))
-	}
 	return orderEndpoints(raw, cs.Priority)
+}
+
+// collectLANEndpoints 返回局域网候选（STUN 中继端口 + 直连隧道端口），仅作同局域网兜底。
+func collectLANEndpoints() []string {
+	ip := localEgressIP()
+	if ip == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(port int) {
+		if port <= 0 {
+			return
+		}
+		s := net.JoinHostPort(ip, strconv.Itoa(port))
+		if seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	if st, err := fetchStunStatus(); err == nil {
+		if listen, _ := st["listen"].(string); listen != "" {
+			add(listenPortOf(listen))
+		}
+	}
+	add(corePort())
+	return out
+}
+
+// lanEndpointsForPriority 让局域网候选跟随「仅 v4 / 仅 v6」过滤；
+// 局域网候选只作兜底，不参与公网端点的排序。
+func lanEndpointsForPriority(eps []string, priority string) []string {
+	priority = normalizePriority(priority)
+	only := ""
+	if priority == "v4-only" {
+		only = "v4"
+	} else if priority == "v6-only" {
+		only = "v6"
+	}
+	if only == "" {
+		return eps
+	}
+	out := make([]string, 0, len(eps))
+	for _, e := range eps {
+		if endpointFamily(e) == only {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// collectConnectEndpoints 汇总全部候选端点：公网端点按优先级在前，局域网端点只作最后兜底。
+// 新客户端的默认 Endpoint 取第一个元素，因此不会再出现「默认端点是 192.168.x.x」的情况。
+func collectConnectEndpoints(cs connectSettings) []string {
+	public := collectPublicEndpoints(cs)
+	seen := map[string]bool{}
+	out := make([]string, 0, len(public)+3)
+	for _, e := range public {
+		if !seen[e] {
+			seen[e] = true
+			out = append(out, e)
+		}
+	}
+	for _, e := range lanEndpointsForPriority(collectLANEndpoints(), cs.Priority) {
+		if !seen[e] {
+			seen[e] = true
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // orderEndpoints 按 v4/v6 优先级排序；v4-only / v6-only 会过滤掉另一协议。
@@ -3378,8 +3536,8 @@ func orderEndpoints(eps []string, priority string) []string {
 			out = append(out, e)
 		}
 	}
-	if len(out) == 0 {
-		// 只选了某一协议但当前没有该协议端点：退回全部候选，避免生成空配置
+	if len(out) == 0 && only == "" {
+		// 只做排序、没选唯一协议时退回全部候选，避免生成空配置。
 		return eps
 	}
 	return out
@@ -3467,12 +3625,13 @@ func handleConnectSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		quick := detectPublicAddressesQuick()
 		writeJSON(w, 200, map[string]interface{}{
-			"ok":         true,
-			"settings":   v,
-			"endpoints":  collectConnectEndpoints(v),
-			"corePort":   corePort(),
-			"detectedV4": quick["v4"],
-			"detectedV6": quick["v6"],
+			"ok":              true,
+			"settings":        v,
+			"endpoints":       collectConnectEndpoints(v),
+			"publicEndpoints": collectPublicEndpoints(v),
+			"corePort":        corePort(),
+			"detectedV4":      quick["v4"],
+			"detectedV6":      quick["v6"],
 		})
 		return
 	}
@@ -3482,6 +3641,7 @@ func handleConnectSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]interface{}{
 		"settings":         v,
 		"endpoints":        collectConnectEndpoints(v),
+		"publicEndpoints":  collectPublicEndpoints(v),
 		"corePort":         corePort(),
 		"detectedV4":       quick["v4"],
 		"detectedV6":       quick["v6"],

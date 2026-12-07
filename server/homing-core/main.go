@@ -35,8 +35,8 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-// Version 是组件版本，随 /readyz、/api/status 暴露，与镜像 1.3.1 保持一致。
-const Version = "1.3.1"
+// Version 是组件版本，随 /readyz、/api/status 暴露，与镜像 1.3.2 保持一致。
+const Version = "1.3.2"
 
 // ---------------- 数据模型 ----------------
 

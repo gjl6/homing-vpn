@@ -1,5 +1,5 @@
 #!/bin/bash
-# Homing 1.3.1 自愈故障注入测试
+# Homing 1.3.2 自愈故障注入测试
 #
 # 用途：在网关**宿主机**上以 root 运行，验证「进程崩溃 / 接口漂移 / 规则被清 /
 # 组件假死 / 出口 TUN 丢失 / 代理内核被杀 / 端口变更」等场景能否自动恢复。
@@ -70,11 +70,17 @@ sys.exit(0 if any(e.get("component")==sys.argv[1] and e.get("action")==sys.argv[
 plumb_ok() { dexec 'cat /data/health/plumb.json' | grep -q '"ok":true'; }
 proxy_ok() { dexec 'cat /data/health/proxy.json' | grep -q '"ok":true'; }
 admin_readyz_ok() { dexec 'wget -q -T 2 -O - http://127.0.0.1:51822/readyz' | grep -q '"status":"ok"'; }
-stun_endpointfile_match() { local addr
-  addr=$(stun_status | python3 -c 'import sys,json
-d=json.load(sys.stdin)
-print((d.get("current") or {}).get("address",""))' 2>/dev/null)
-  [ -n "$addr" ] && dexec 'cat /data/stun/endpoint.json' | grep -qF "$addr"
+stun_endpointfile_match() { local j v4 v6 f fv4 fv6
+  j=$(stun_status)
+  [ -n "$j" ] || return 1
+  v4=$(printf '%s' "$j" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("endpointV4",""))' 2>/dev/null)
+  v6=$(printf '%s' "$j" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("endpointV6",""))' 2>/dev/null)
+  f=$(dexec 'cat /data/stun/endpoint.json')
+  [ -n "$f" ] || return 1
+  fv4=$(printf '%s' "$f" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("v4",""))' 2>/dev/null)
+  fv6=$(printf '%s' "$f" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("v6",""))' 2>/dev/null)
+  # v4/v6 分槽一致才算收敛（1.3.2 起 endpoint.json 与 /status 都按协议族分开）
+  [ "$v4" = "$fv4" ] && [ "$v6" = "$fv6" ]
 }
 proxy_component_ok() { healthd_status | python3 -c 'import sys,json
 d=json.load(sys.stdin)

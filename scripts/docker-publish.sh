@@ -4,7 +4,7 @@
 # 用法：
 #   1) .env 里设置：
 #        HOMING_IMAGE_PREFIX=yourname/
-#        HOMING_VERSION=1.3.1
+#        HOMING_VERSION=1.3.2
 #   2) docker login
 #   3) bash scripts/docker-publish.sh
 #

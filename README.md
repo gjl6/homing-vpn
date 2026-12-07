@@ -90,7 +90,7 @@ flowchart LR
 - 第三层：`homing-healthd`。只有持续失败（连续 3 次探测/心跳过期）才动作；all 模式用 `sv force-stop` + `sv start`，分容器模式用 `docker restart`，带 15s→45s→2m→5m 退避、启动宽限与事件记录，避免重启风暴。
 - 出口按 fail-closed 处理：TUN 不可用时给代理客户端加 blackhole，宁可断网也不回落到直连泄漏。
 
-## 自愈与健康检查（1.3.1）
+## 自愈与健康检查（1.3.2）
 
 | 组件 | 健康入口 | 说明 |
 | --- | --- | --- |
@@ -135,11 +135,29 @@ docker-compose.hub.yml     单容器模式（直接拉 Docker Hub 镜像）
 
 ### 方式一：直接用 Docker Hub 镜像（不克隆仓库）
 
-镜像：`gjl168168/homing:1.3.1`，`latest` 同版本。
+镜像：`gjl168168/homing:1.3.2`，`latest` 同版本。
 
-> 1.3.1 已完成构建、单元测试与故障注入测试，并已发布到 Docker Hub（`1.3.1` / `latest` 同 digest）。
-> 无法访问 Docker Hub 时，可用发布附带的离线镜像包（`docker load -i homing-1.3.1.tar.gz`），
+> 1.3.2 已完成构建、单元测试与故障注入测试，并已发布到 Docker Hub（`1.3.2` / `latest` 同 digest）。
+> digest：`sha256:219199a4a744a1e49ecef7e5bfa133a15560a5ba0651c8548702c68196e04a21`；
+> 离线包 `homing-1.3.2.tar.gz`（94,014,895 字节，sha256 `67e21c9d59107144ff9083fdaadce20044b3aaf19855e6ea83a3dc7a6d9f6118`）。
+> 无法访问 Docker Hub 时，可用发布附带的离线镜像包（`docker load -i homing-1.3.2.tar.gz`），
 > 或克隆仓库后用 `docker compose -f docker-compose.single.yml up -d --build` 从源码构建。
+
+### 1.3.2 更新（STUN 端点与打洞）
+
+- **STUN 投票修复**：同一轮里所有 STUN 服务器的回包都会计入投票（之前第一台回包就把事务删掉，
+  等于每轮只有 1 票，端点实际上是在各服务器看到的映射之间随机跳，IPv4/IPv6 来回翻转）。
+- **v4 / v6 分槽发布**：公告板 TXT、`/data/stun/endpoint.json`、管理台概览按协议族分开——
+  `v4=` 只放 IPv4 打洞端点（没有就留空），`v6=` 放 `[IPv6]:隧道端口` 直连端点；
+  IPv6 地址再也不会出现在 `v4=` 里。
+- **对称 NAT 识别**：同一轮多台服务器看到的 v4 映射互不相同时（运营商 CGNAT 常见），
+  说明打洞端点对外不可达；1.3.2 停止发布这种 v4 端点，并在 `stun /status` 的 `v4Punch`
+  与管理台概览提示「IPv4 打洞不可用」，IPv6 直连不受影响。
+- **端点候选排序修复**：管理台「端点写入」与新客户端默认 Endpoint 只取公网端点
+  （IPv4 打洞 → IPv6 直连），局域网地址只作为候选列表末尾的同网兜底，
+  不再被写成新客户端的默认 Endpoint。
+- **短时抖动不刷 DNS**：v4 端点保留 5 分钟有效期；v4/v6 内容都没变化时不重复发布。
+- 故障注入回归：34/34 PASS。
 
 #### docker run（单容器）
 
@@ -154,7 +172,7 @@ docker run -d --name homing --restart unless-stopped \
   -v /lib/modules:/lib/modules:ro \
   -e TZ=Asia/Shanghai \
   -e ADMIN_PASSWORD='改成你的登录密码' \
-  gjl168168/homing:1.3.1 all
+  gjl168168/homing:1.3.2 all
 ```
 
 #### docker compose（单容器，推荐）
@@ -169,7 +187,7 @@ HOMING_DATA_DIR=/opt/homing/data ADMIN_PASSWORD='改成你的登录密码' \
 升级：
 
 ```bash
-docker pull gjl168168/homing:1.3.1
+docker pull gjl168168/homing:1.3.2
 docker compose -f docker-compose.hub.yml up -d --force-recreate
 ```
 
@@ -181,7 +199,7 @@ docker compose -f docker-compose.hub.yml up -d --force-recreate
 git clone https://github.com/gjl6/homing-vpn.git /opt/homing
 cd /opt/homing
 cp .env.example .env
-# .env 里设置：HOMING_IMAGE_PREFIX=gjl168168/   HOMING_VERSION=1.3.1
+# .env 里设置：HOMING_IMAGE_PREFIX=gjl168168/   HOMING_VERSION=1.3.2
 docker compose pull
 docker compose up -d --no-build
 ```
@@ -277,7 +295,7 @@ docker compose -f docker-compose.single.yml up -d --build
 
 | 位置 | 填什么 |
 | --- | --- |
-| 镜像 | `gjl168168/homing:1.3.1`（或导入离线 tar 包） |
+| 镜像 | `gjl168168/homing:1.3.2`（或导入离线 tar 包） |
 | 命令 / CMD | `all`；1.2.2 起也可以留空，镜像默认就是 `all` |
 | 网络 | `host`（使用与宿主机相同的网络） |
 | 端口设置 | 会自动显示 `51822/tcp`（管理台）、`18081/tcp`（公网自检页）、`51820/udp`（隧道）；host 网络下不需要再做映射，能看到即可 |

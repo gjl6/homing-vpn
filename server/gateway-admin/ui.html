@@ -694,10 +694,10 @@ details.more .more-body{margin-top:7px;font-size:11.5px;line-height:1.7;color:va
             </div>
             <div class="field">
               <label>记录内容模板</label>
-              <input class="input" id="dns-valuetpl" placeholder="v1;v4={{endpoint}};v6={{v6endpoint}};ts={{ts}}">
+              <input class="input" id="dns-valuetpl" placeholder="v1;v4={{v4endpoint}};v6={{v6endpoint}};ts={{ts}}">
               <details class="more" style="margin-top:8px">
                 <summary>可用变量</summary>
-                <div class="more-body">{{endpoint}} {{ip}} {{port}} {{v6endpoint}} {{v6addr}} {{v6port}} {{record}} {{domain}} {{ts}}</div>
+                <div class="more-body">{{v4endpoint}} {{endpoint}}（同 v4） {{ip}} {{port}} {{v6endpoint}} {{v6addr}} {{v6port}} {{anyendpoint}} {{record}} {{domain}} {{ts}}</div>
               </details>
             </div>
             <div class="field">
@@ -1037,7 +1037,7 @@ async function refresh(manual) {
   const dotClass = direct ? 'ok' : (cur ? (okAgo >= 0 && okAgo < 40 ? 'ok' : 'warn') : 'bad');
   dot.className = 'dot ' + dotClass;
   txt.textContent = direct ? '公网直连' : (cur ? (okAgo >= 0 && okAgo < 40 ? '隧道正常' : '端点保活超时') : '等待端点');
-  $('side-ep').textContent = (S.connectEndpoints && S.connectEndpoints[0]) || (cur ? cur.address : '—');
+  $('side-ep').textContent = (S.publicEndpoints && S.publicEndpoints[0]) || (S.connectEndpoints && S.connectEndpoints[0]) || (cur ? cur.address : '—');
   if ($('top-dot')) {
     $('top-dot').className = 'dot ' + dotClass;
     $('top-live-text').textContent = direct ? '公网直连' : (cur ? (okAgo >= 0 && okAgo < 40 ? '隧道正常' : '端点超时') : '等待端点');
@@ -1069,10 +1069,11 @@ function render() {
   const okAgo = lastOk ? Math.round((Date.now() - lastOk)/1000) : -1;
   const ok = cur && okAgo >= 0 && okAgo < 40;
 
-  // 连接方式 / 端点：优先显示「实际会写进客户端的端点」，而不是永远显示 STUN 映射
+  // 连接方式 / 端点：优先显示「实际会写进客户端的公网端点」（局域网候选只作兜底，不在这里显示）
   const modeDirect = !!(S.connect && S.connect.stunEnabled === false);
-  const endpoints = (S.connectEndpoints || []).filter(Boolean);
-  const v4 = endpoints.find(e => !e.startsWith('[')) || (cur && cur.address && !cur.address.startsWith('[') ? cur.address : '');
+  const publicEps = (S.publicEndpoints && S.publicEndpoints.length ? S.publicEndpoints : (S.connectEndpoints || [])).filter(Boolean);
+  const endpoints = publicEps;
+  const v4 = endpoints.find(e => !e.startsWith('[')) || '';
   const v6 = endpoints.find(e => e.startsWith('[')) || st.v6Endpoint || '';
   const selected = endpoints[0] || (cur ? cur.address : '');
   const epAddr = selected || '—';
@@ -1514,6 +1515,7 @@ async function loadConnectSettings() {
     const c = r.settings || {};
     S.connect = c;
     S.connectEndpoints = r.endpoints || [];
+    S.publicEndpoints = r.publicEndpoints || r.endpoints || [];
     if ($('conn-stun')) $('conn-stun').checked = c.stunEnabled !== false;
     if ($('conn-v4')) $('conn-v4').value = c.publicV4 || '';
     if ($('conn-v6')) $('conn-v6').value = c.publicV6 || '';
@@ -1558,6 +1560,7 @@ async function saveConnect() {
     const r = await api('/api/connect-settings', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
     S.connect = r.settings || body;
     S.connectEndpoints = r.endpoints || [];
+    S.publicEndpoints = r.publicEndpoints || r.endpoints || [];
     setConnState('已保存', 'ok');
     toast(body.stunEnabled ? '已保存：STUN 打洞 + ' + body.priority : '已保存：公网直连 + ' + body.priority, 'ok');
     await refresh(false);
@@ -1802,7 +1805,7 @@ async function loadConfig() {
   $('dns-provider').value = dnsCfg.provider || '';
   $('dns-record').value = dnsCfg.record || '';
   $('dns-domain').value = dnsCfg.domain || '';
-  $('dns-valuetpl').value = dnsCfg.valueTpl || 'v1;v4={{endpoint}};v6={{v6endpoint}};ts={{ts}}';
+  $('dns-valuetpl').value = dnsCfg.valueTpl || 'v1;v4={{v4endpoint}};v6={{v6endpoint}};ts={{ts}}';
   $('dns-autocreate').checked = dnsCfg.autoCreate !== false;
   const v6 = c.v6 || {};
   $('v6-enabled').checked = !!v6.enabled;
@@ -1857,7 +1860,7 @@ async function saveDNS() {
     provider: prov,
     record: $('dns-record').value.trim(),
     domain: $('dns-domain').value.trim(),
-    valueTpl: $('dns-valuetpl').value.trim() || 'v1;v4={{endpoint}};v6={{v6endpoint}};ts={{ts}}',
+    valueTpl: $('dns-valuetpl').value.trim() || 'v1;v4={{v4endpoint}};v6={{v6endpoint}};ts={{ts}}',
     autoCreate: $('dns-autocreate').checked
   });
   try {

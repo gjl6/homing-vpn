@@ -220,7 +220,7 @@ func TestReadyzContract(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
 		t.Fatalf("readyz 不是合法 JSON: %v", err)
 	}
-	if body["component"] != "core" || body["version"] != "1.3.1" {
+	if body["component"] != "core" || body["version"] != "1.3.2" {
 		t.Fatalf("component/version 字段错误: %v", body)
 	}
 	if body["status"] != "ok" {
@@ -303,7 +303,7 @@ func TestStatusContract(t *testing.T) {
 			t.Fatalf("probe 缺少字段 %q", key)
 		}
 	}
-	if body["version"] != "1.3.1" {
+	if body["version"] != "1.3.2" {
 		t.Fatalf("version = %v", body["version"])
 	}
 }

@@ -38,7 +38,7 @@ func TestWriteJSONAtomic(t *testing.T) {
 	}
 
 	// 覆盖写：更新 version 后再次写入应成功替换旧文件。
-	snap.Version = "1.3.1-test"
+	snap.Version = "1.3.2-test"
 	if err := writeJSONAtomic(path, snap); err != nil {
 		t.Fatalf("覆盖原子写失败：%v", err)
 	}
@@ -46,7 +46,7 @@ func TestWriteJSONAtomic(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatalf("覆盖后文件不是合法 JSON：%v", err)
 	}
-	if got.Version != "1.3.1-test" {
+	if got.Version != "1.3.2-test" {
 		t.Fatalf("覆盖写未生效，version=%q", got.Version)
 	}
 
@@ -82,7 +82,7 @@ func TestDaemonSnapshot(t *testing.T) {
 	if snap.Version != Version {
 		t.Fatalf("快照 version 应为 %q，实际 %q", Version, snap.Version)
 	}
-	if snap.Version != "1.3.1" {
+	if snap.Version != "1.3.2" {
 		t.Fatalf("版本号必须为 1.3.1，实际 %q", snap.Version)
 	}
 	if snap.Mode != "all" {
@@ -145,7 +145,7 @@ func TestDaemonWriteSnapshot(t *testing.T) {
 	if err := json.Unmarshal(data, &snap); err != nil {
 		t.Fatalf("selfheal.json 解析失败：%v", err)
 	}
-	if snap.Version != "1.3.1" || len(snap.Components) != 5 {
+	if snap.Version != "1.3.2" || len(snap.Components) != 5 {
 		t.Fatalf("selfheal.json 内容不符：version=%q components=%d", snap.Version, len(snap.Components))
 	}
 }

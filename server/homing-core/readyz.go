@@ -4,7 +4,7 @@ package main
 //
 // /readyz 契约（1.3.1）：
 //
-//	{"status":"ok|failed","component":"core","version":"1.3.1","checks":{
+//	{"status":"ok|failed","component":"core","version":"1.3.2","checks":{
 //	   "iface":{"ok":true,"detail":""},"wg":{"ok":true},"addrs":{"ok":true},
 //	   "nat":{"ok":true},"forwarding":{"ok":true},"probe":{"ok":true}},
 //	 "lastReconcile":"...","reconcileErrors":0,"probePort":51824}
